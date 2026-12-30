@@ -340,17 +340,19 @@ does not matter.
   ```text
   Error: Could not symlink <src relative to the keg>
   Target <dst>
-  already exists. You may want to remove it:
+  already exists. To remove it, run:
     rm '<dst>'
 
-  To force the link and overwrite all conflicting files:
-    brew link --overwrite <name>
-
-  To list all files that would be deleted:
+  To list all files that would be deleted, run:
     brew link --overwrite <name> --dry-run
+
+  To force the link and overwrite all conflicting files, run:
+    brew link --overwrite <name>
   ```
 
   When `<dst>` resolves into another keg the middle paragraph is `is a symlink belonging to <other>. You can unlink it:` / `  brew unlink <other>` instead. `--overwrite` deletes the destination first; a destination covered by `link_overwrite_paths` is moved to `$CACHE/Backup/<path relative to the prefix>` and restored if the link fails. Roll back links created so far on failure.
+- A conflicting symlink that an installed cask owns is replaced instead (Homebrew 7), with a trailing `Overwrote symlinks from the <token> cask:` warning that names `brew unlink --formula <name> && brew link --cask <token>`; a failed link puts it back.
+- Removing a keg while another version stays installed keeps `opt/<alias>` and `opt/<name>@N` records that still resolve; only dangling ones go (`Keg#uninstall`, `Keg#remove_old_aliases`). `cleanup` never unlinks.
 - `unlink` removes every symlink in the prefix that resolves into the keg and prunes empty directories, then removes the linked record. Info files are unregistered with `install-info --delete`.
 
 Keg-only reasons text: `:versioned_formula` -> "this is an alternate version of another formula"; `:provided_by_macos` -> "macOS already provides this software and installing another version in\nparallel can cause all kinds of trouble"; `:shadowed_by_macos` -> "macOS provides similar software and installing this software in\nparallel can cause all kinds of trouble"; a string is used verbatim. Caveat text: `<name> is keg-only, which means it was not symlinked into <prefix>,\nbecause <reason>.` followed by PATH / LDFLAGS / CPPFLAGS / PKG_CONFIG_PATH hints when `bin`, `lib`, `include`, `lib/pkgconfig` exist.

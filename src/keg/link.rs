@@ -14,6 +14,7 @@
 //! directories it emptied, and removes the record. `optlink` maintains
 //! `opt/<name>`, `opt/<alias>` and `opt/<oldname>` links.
 
+use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 
 use crate::config::Config;
@@ -159,6 +160,7 @@ pub fn link_with_aliases(
                 linker.symlink(&cfg.linked_record(&keg.name), &keg.path)?;
             }
             linker.warn_about_backups();
+            linker.warn_about_cask_links();
             Ok(created)
         }
         Err(e) => {
@@ -175,6 +177,7 @@ pub fn link_with_aliases(
                 },
             );
             linker.restore_backups();
+            linker.restore_cask_links();
             Err(e)
         }
     }
@@ -363,6 +366,16 @@ struct Linker<'a> {
     /// Conflicting files moved to `$CACHE/Backup` by a `link_overwrite_paths`
     /// match, as `(original, backup)`.
     backups: Vec<(PathBuf, PathBuf)>,
+    /// Symlinks installed casks own, read on the first conflict.
+    cask_links: Option<HashMap<PathBuf, String>>,
+    /// Cask symlinks this link replaced (`@overwritten_cask_symlinks`).
+    overwritten_cask_links: Vec<CaskLink>,
+}
+
+struct CaskLink {
+    path: PathBuf,
+    token: String,
+    source: PathBuf,
 }
 
 impl<'a> Linker<'a> {
@@ -379,6 +392,8 @@ impl<'a> Linker<'a> {
             overwrite_globs,
             created: 0,
             backups: Vec::new(),
+            cask_links: None,
+            overwritten_cask_links: Vec::new(),
         }
     }
 
@@ -560,6 +575,7 @@ impl<'a> Linker<'a> {
 
         let exists = dst.exists() || dst.is_symlink();
         if self.opts.overwrite && exists {
+            self.record_cask_link(dst);
             remove_path(dst)?;
         } else if exists {
             // A broken symlink is simply replaced; a real file is a conflict
@@ -568,6 +584,8 @@ impl<'a> Linker<'a> {
                 let _ = std::fs::remove_file(dst);
             } else if self.overwrite_allowed(dst) {
                 self.back_up(dst)?;
+            } else if self.record_cask_link(dst) {
+                std::fs::remove_file(dst)?;
             } else {
                 return Err(Error::user(conflict_message(self.cfg, self.keg, src, dst)));
             }
@@ -643,6 +661,64 @@ impl<'a> Linker<'a> {
         }
     }
 
+    /// `Keg#record_cask_symlink`: remember `dst` when an installed cask owns it.
+    /// Casks never replace a formula's symlink, but formulae replace a cask's.
+    fn record_cask_link(&mut self, dst: &Path) -> bool {
+        let Ok(source) = std::fs::read_link(dst) else {
+            return false;
+        };
+        let cfg = self.cfg;
+        let links = self
+            .cask_links
+            .get_or_insert_with(|| crate::cask::artifacts::installed_symlinks(cfg));
+        let Some(token) = links.get(dst) else {
+            return false;
+        };
+        self.overwritten_cask_links.push(CaskLink {
+            path: dst.to_path_buf(),
+            token: token.clone(),
+            source,
+        });
+        true
+    }
+
+    fn restore_cask_links(&mut self) {
+        for link in self.overwritten_cask_links.drain(..) {
+            if let Some(parent) = link.path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let _ = std::fs::remove_file(&link.path);
+            let _ = std::os::unix::fs::symlink(&link.source, &link.path);
+        }
+    }
+
+    fn warn_about_cask_links(&self) {
+        let mut tokens: Vec<&str> = Vec::new();
+        for link in &self.overwritten_cask_links {
+            if !tokens.contains(&link.token.as_str()) {
+                tokens.push(&link.token);
+            }
+        }
+        for token in tokens {
+            crate::output::opoo(&self.cask_links_message(token));
+        }
+    }
+
+    fn cask_links_message(&self, token: &str) -> String {
+        let paths: Vec<String> = self
+            .overwritten_cask_links
+            .iter()
+            .filter(|link| link.token == token)
+            .map(|link| link.path.display().to_string())
+            .collect();
+        format!(
+            "Overwrote symlinks from the {token} cask:\n  {}\nTo restore them, run:\n  \
+             brew unlink --formula {} && brew link --cask {token}",
+            paths.join("\n  "),
+            self.keg.name
+        )
+    }
+
     fn warn_about_backups(&self) {
         if self.backups.is_empty() {
             return;
@@ -667,7 +743,7 @@ fn conflict_message(cfg: &Config, keg: &Keg, src: &Path, dst: &Path) -> String {
             other.name, other.name
         ),
         None => format!(
-            "already exists. You may want to remove it:\n  rm '{}'\n",
+            "already exists. To remove it, run:\n  rm '{}'\n",
             dst.display()
         ),
     };
@@ -675,8 +751,8 @@ fn conflict_message(cfg: &Config, keg: &Keg, src: &Path, dst: &Path) -> String {
     // ends with one, so the blank line before the next paragraph is real.
     format!(
         "Could not symlink {}\nTarget {}\n{suggestion}\n\
-         To force the link and overwrite all conflicting files:\n  brew link --overwrite {}\n\n\
-         To list all files that would be deleted:\n  brew link --overwrite {} --dry-run\n",
+         To list all files that would be deleted, run:\n  brew link --overwrite {} --dry-run\n\n\
+         To force the link and overwrite all conflicting files, run:\n  brew link --overwrite {}\n",
         relative_path(src, &keg.path).display(),
         dst.display(),
         keg.name,
@@ -1235,9 +1311,9 @@ mod tests {
             format!(
                 "Could not symlink bin/other\n\
                  Target {}\n\
-                 already exists. You may want to remove it:\n  rm '{}'\n\n\
-                 To force the link and overwrite all conflicting files:\n  brew link --overwrite demo\n\n\
-                 To list all files that would be deleted:\n  brew link --overwrite demo --dry-run\n",
+                 already exists. To remove it, run:\n  rm '{}'\n\n\
+                 To list all files that would be deleted, run:\n  brew link --overwrite demo --dry-run\n\n\
+                 To force the link and overwrite all conflicting files, run:\n  brew link --overwrite demo\n",
                 dst.display(),
                 dst.display()
             )
@@ -1251,6 +1327,90 @@ mod tests {
             std::fs::read_to_string(f.cfg.prefix.join("bin/other")).unwrap(),
             "someone else\n"
         );
+    }
+
+    /// An installed cask whose `bin/<name>` symlinks are in the prefix.
+    fn install_cask(f: &Fixture, token: &str, binaries: &[&str]) {
+        let caskroom = f.cfg.caskroom().join(token);
+        let staged = caskroom.join("1.0");
+        let metadata = caskroom.join(".metadata");
+        std::fs::create_dir_all(&staged).unwrap();
+        std::fs::create_dir_all(metadata.join("1.0/20260101000000.000/Casks")).unwrap();
+        let artifacts: Vec<_> = binaries
+            .iter()
+            .map(|b| serde_json::json!({"binary": [b]}))
+            .collect();
+        std::fs::write(
+            metadata.join("INSTALL_RECEIPT.json"),
+            serde_json::json!({"uninstall_artifacts": artifacts}).to_string(),
+        )
+        .unwrap();
+        let caskfile = metadata.join(format!("1.0/20260101000000.000/Casks/{token}.json"));
+        std::fs::write(caskfile, "{}").unwrap();
+        for binary in binaries {
+            std::fs::write(staged.join(binary), b"cask\n").unwrap();
+            std::os::unix::fs::symlink(staged.join(binary), f.cfg.prefix.join("bin").join(binary))
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn a_cask_symlink_gives_way_to_a_formula() {
+        let f = Fixture::new();
+        install_cask(&f, "demo-app", &["demo", "democtl"]);
+        let keg = f.keg("demo", "1.0", &["bin/demo", "bin/democtl"]);
+        let bin = f.cfg.prefix.join("bin");
+
+        for overwrite in [false, true] {
+            let opts = LinkOptions {
+                overwrite,
+                ..Default::default()
+            };
+            let mut linker = Linker::new(&f.cfg, &keg, &[], opts);
+            linker.link_everything().unwrap();
+            assert_eq!(
+                std::fs::read_link(bin.join("demo")).unwrap(),
+                Path::new("../Cellar/demo/1.0/bin/demo")
+            );
+            assert_eq!(
+                linker.cask_links_message("demo-app"),
+                format!(
+                    "Overwrote symlinks from the demo-app cask:\n  {0}/demo\n  {0}/democtl\n\
+                     To restore them, run:\n  \
+                     brew unlink --formula demo && brew link --cask demo-app",
+                    bin.display()
+                )
+            );
+            linker.restore_cask_links();
+            assert!(std::fs::read_link(bin.join("demo")).unwrap().is_absolute());
+        }
+    }
+
+    #[test]
+    fn a_failed_link_puts_cask_symlinks_back() {
+        let f = Fixture::new();
+        install_cask(&f, "demo-app", &["demo"]);
+        let keg = f.keg("demo", "1.0", &["bin/demo", "bin/zzz"]);
+        std::fs::write(f.cfg.prefix.join("bin/zzz"), b"someone else\n").unwrap();
+        link(&f.cfg, &keg, &[], LinkOptions::default()).unwrap_err();
+        assert_eq!(
+            std::fs::read_link(f.cfg.prefix.join("bin/demo")).unwrap(),
+            f.cfg.caskroom().join("demo-app/1.0/demo")
+        );
+    }
+
+    #[test]
+    fn a_symlink_the_cask_does_not_own_is_a_conflict() {
+        let f = Fixture::new();
+        install_cask(&f, "demo-app", &["demo"]);
+        let dst = f.cfg.prefix.join("bin/demo");
+        let other = f.cfg.prefix.join("lib/other");
+        std::fs::write(&other, b"other\n").unwrap();
+        std::fs::remove_file(&dst).unwrap();
+        std::os::unix::fs::symlink(&other, &dst).unwrap();
+        let keg = f.keg("demo", "1.0", &["bin/demo"]);
+        link(&f.cfg, &keg, &[], LinkOptions::default()).unwrap_err();
+        assert_eq!(std::fs::read_link(&dst).unwrap(), other);
     }
 
     #[test]

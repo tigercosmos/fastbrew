@@ -1,8 +1,8 @@
 //! Ad-hoc re-signing of modified Mach-O files (`extend/os/mac/keg.rb`).
 //!
 //! `codesign --sign - --force --preserve-metadata=entitlements,requirements,flags,runtime <file>`;
-//! on failure copy the file to a new inode and retry once (a known workaround
-//! for a `codesign` bug). Run in parallel across files with `rayon`, making
+//! on failure sign a copy on a new inode and move it over the original. Run in
+//! parallel across files with `rayon`, making
 //! each file writable first if needed (`Utils::Path.ensure_writable`).
 
 use std::path::Path;
@@ -49,9 +49,9 @@ pub fn codesign_one(file: &Path) {
     if sign(file) {
         return;
     }
-    // Known workaround for a `codesign` bug: copy the file to another inode,
-    // then move it back over the original, and sign again.
-    if copy_through_new_inode(file).is_ok() && sign(file) {
+    // Retry on a new inode at a different path, and sign before moving it back:
+    // macOS may restore `com.apple.provenance` at the original path.
+    if sign_through_new_inode(file).unwrap_or(false) {
         return;
     }
     onoe(&format!(
@@ -76,7 +76,7 @@ fn sign(file: &Path) -> bool {
         .unwrap_or(false)
 }
 
-fn copy_through_new_inode(file: &Path) -> std::io::Result<()> {
+fn sign_through_new_inode(file: &Path) -> std::io::Result<bool> {
     let dir = file.parent().unwrap_or_else(|| Path::new("."));
     let tmp = tempfile::Builder::new()
         .prefix("workaround")
@@ -84,8 +84,11 @@ fn copy_through_new_inode(file: &Path) -> std::io::Result<()> {
     let mode = std::fs::metadata(file)?.permissions();
     std::fs::copy(file, tmp.path())?;
     std::fs::set_permissions(tmp.path(), mode)?;
+    if !sign(tmp.path()) {
+        return Ok(false);
+    }
     tmp.persist(file).map_err(|e| e.error)?;
-    Ok(())
+    Ok(true)
 }
 
 /// Whether `codesign --verify` accepts the file. Used by tests and by

@@ -10,6 +10,7 @@
 //! representation therefore drives an install from the API and an uninstall
 //! from an installed receipt.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -879,6 +880,31 @@ fn target_links_to_source(target: &Path, source: &Path) -> bool {
         (Ok(resolved), Ok(source)) => resolved == source,
         _ => false,
     }
+}
+
+/// Every prefix symlink an installed cask still owns, by target path
+/// (`Keg#record_cask_symlink`'s table).
+pub fn installed_symlinks(cfg: &Config) -> HashMap<PathBuf, String> {
+    let mut links = HashMap::new();
+    for installed in super::installed_casks(cfg) {
+        let dirs = CaskDirs::read_or_resolve(cfg, &installed.config_path(), &[]);
+        let ctx = super::install::installed_context(&installed);
+        for spec in super::install::installed_specs(cfg, &dirs, &installed, None) {
+            if !SYMLINKED_KINDS.contains(&spec.kind.as_str()) {
+                continue;
+            }
+            let (Ok(source), Ok(target)) = (
+                artifact_source(&ctx, &spec),
+                artifact_target(cfg, &dirs, &ctx, &spec),
+            ) else {
+                continue;
+            };
+            if target_links_to_source(&target, &source) {
+                links.insert(target, installed.token.clone());
+            }
+        }
+    }
+    links
 }
 
 /// `Symlinked#link_action`'s second ownership test: the link resolves into this

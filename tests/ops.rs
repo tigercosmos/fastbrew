@@ -405,7 +405,7 @@ fn a_link_conflict_keeps_the_keg_and_fails_the_run() {
     assert!(out.contains("Could not symlink bin/jq"), "{out}");
     assert!(
         out.contains(&format!(
-            "Target {}\nalready exists. You may want to remove it:",
+            "Target {}\nalready exists. To remove it, run:",
             sb.prefix.join("bin/jq").display()
         )),
         "{out}"

@@ -872,7 +872,7 @@ fn unlink_link_conflicts_and_overwrite() {
     );
     assert!(
         conflict.contains(&format!(
-            "Target {}\nalready exists. You may want to remove it:\n  rm '{}'",
+            "Target {}\nalready exists. To remove it, run:\n  rm '{}'",
             sb.prefix.join("bin/jq").display(),
             sb.prefix.join("bin/jq").display()
         )),
@@ -880,13 +880,13 @@ fn unlink_link_conflicts_and_overwrite() {
     );
     assert!(
         conflict.contains(
-            "To force the link and overwrite all conflicting files:\n  brew link --overwrite jq"
+            "To force the link and overwrite all conflicting files, run:\n  brew link --overwrite jq"
         ),
         "{conflict}"
     );
     assert!(
         conflict.contains(
-            "To list all files that would be deleted:\n  brew link --overwrite jq --dry-run"
+            "To list all files that would be deleted, run:\n  brew link --overwrite jq --dry-run"
         ),
         "{conflict}"
     );
