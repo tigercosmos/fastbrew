@@ -14,7 +14,7 @@ jobs:
     name: Build, attest and publish (macOS arm64)
     runs-on: macos-15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Build
@@ -32,13 +32,13 @@ jobs:
           (cd dist && shasum -a 256 fastbrew-aarch64-apple-darwin.tar.gz fastbrew-aarch64-apple-darwin > SHA256SUMS)
           cat dist/SHA256SUMS
       - name: Attest build provenance
-        uses: actions/attest-build-provenance@v2
+        uses: actions/attest-build-provenance@v4
         with:
           subject-path: |
             dist/fastbrew-aarch64-apple-darwin.tar.gz
             dist/fastbrew-aarch64-apple-darwin
       - name: Publish release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           files: |
             dist/fastbrew-aarch64-apple-darwin.tar.gz
