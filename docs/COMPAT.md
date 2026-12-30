@@ -596,7 +596,9 @@ Homebrew merges the manifest's `sh.brew.sbom.supplement` into it.
 formula disabled, which wins over any deprecation: installing is refused unless
 `--force` is given. Before that date it only deprecates, and only when there is
 no `deprecate!` stanza; a `deprecate!` with a future date does nothing yet. A
-deprecated formula installs with a warning. The sentence after the reason is
+deprecated formula installs with a warning. DIFFERENCE: `install --dry-run`
+of a disabled formula is refused too; Homebrew prints the plan and refuses only
+the real install. The sentence after the reason is
 `It was disabled on <date>.`, `It will be disabled on <date>.`, or, when only
 `deprecate!` gives a date, `The estimated disable date is <date>.` (twelve
 months later, left out once that has passed). The title's `stable <version>` is the spec's version, never
