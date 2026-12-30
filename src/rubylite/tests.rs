@@ -448,7 +448,7 @@ fn parses_cask_stanzas_that_shape_the_staged_files() {
   rename "x-*.bin", "x.bin"
   rename "y", "z"
   stage_only true
-  command_wrapper "x", executable: "#{appdir}/X.app/Contents/MacOS/X"
+  command_wrapper "x", executable: "#{staged_path}/x.sh"
   generate_completions_from_executable "x", "completion", shells: [:bash, :zsh]
 end
 "##;
@@ -470,7 +470,7 @@ end
                 "command_wrapper".to_string(),
                 vec![
                     json!("x"),
-                    json!({":executable": "$APPDIR/X.app/Contents/MacOS/X"})
+                    json!({":executable": "$HOMEBREW_PREFIX/Caskroom/x/1/x.sh"})
                 ]
             ),
             (

@@ -90,6 +90,10 @@ pub fn cask_vars(token: &str, version: Option<&str>, host: &HostCtx) -> BTreeMap
     ]);
     if let Some(v) = version {
         vars.insert("version".to_string(), v.to_string());
+        vars.insert(
+            "staged_path".to_string(),
+            format!("$HOMEBREW_PREFIX/Caskroom/{token}/{v}"),
+        );
     }
     vars
 }
