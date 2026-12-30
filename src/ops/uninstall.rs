@@ -11,7 +11,7 @@ use crate::api::index::Index;
 use crate::config::Config;
 use crate::deps;
 use crate::error::{Error, Result};
-use crate::keg::link::{LinkOptions, remove_records, unlink};
+use crate::keg::link::{LinkOptions, rack_aliases, remove_records, unlink};
 use crate::keg::{self, Keg};
 use crate::model::FormulaEntry;
 use crate::ops::install::pluralize;
@@ -166,13 +166,11 @@ pub fn uninstall_formulae(
 
 /// `Keg#uninstall`: remove the keg directory and every record pointing at it.
 fn remove_keg(cfg: &Config, index: &Index, keg: &Keg) -> Result<()> {
-    let entry = index.formula(&keg.name);
-    let aliases = entry
-        .as_ref()
-        .map(|e| e.aliases.clone())
-        .or_else(|| keg.receipt().ok().map(|r| r.aliases))
+    let aliases = rack_aliases(cfg, &keg.name);
+    let oldnames = index
+        .formula(&keg.name)
+        .map(|e| e.oldnames)
         .unwrap_or_default();
-    let oldnames = entry.map(|e| e.oldnames).unwrap_or_default();
 
     let _ = unlink(cfg, keg, LinkOptions::default());
     std::fs::remove_dir_all(&keg.path).map_err(|e| {

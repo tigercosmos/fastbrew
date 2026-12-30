@@ -296,12 +296,28 @@ pub fn optlink(cfg: &Config, keg: &Keg, aliases: &[String], oldnames: &[String])
     Ok(())
 }
 
+/// Aliases recorded by any keg in `name`'s rack. `Keg#uninstall` reads them
+/// before it deletes the keg, so callers of [`remove_records`] do too.
+pub fn rack_aliases(cfg: &Config, name: &str) -> Vec<String> {
+    crate::keg::installed_kegs(cfg, name)
+        .iter()
+        .filter_map(|keg| keg.receipt().ok())
+        .flat_map(|receipt| receipt.aliases)
+        .collect()
+}
+
 /// Remove `opt/<name>`, `var/homebrew/linked/<name>`, alias and oldname
-/// records for a keg being uninstalled (`Keg#uninstall`).
+/// records that pointed at a keg whose directory is already gone
+/// (`Keg#uninstall`).
+///
+/// Another version may still be installed, so a record that resolves is kept:
+/// Homebrew reads the plain aliases from the deleted keg's receipt, which by
+/// then is empty, and keeps a versioned alias while its target exists.
+/// `rack_aliases` comes from [`rack_aliases`].
 pub fn remove_records(
     cfg: &Config,
     keg: &Keg,
-    aliases: &[String],
+    rack_aliases: &[String],
     oldnames: &[String],
 ) -> Result<()> {
     if keg.is_optlinked(cfg) {
@@ -314,8 +330,15 @@ pub fn remove_records(
         let _ = std::fs::remove_file(&record);
         rmdir_if_possible(record.parent().unwrap_or(&cfg.prefix));
     }
-    remove_old_aliases(cfg, keg, aliases);
     let opt = cfg.opt_dir();
+    for alias in rack_aliases {
+        for link in [opt.join(alias), cfg.linked_record(alias)] {
+            if link.is_symlink() && !link.exists() {
+                let _ = std::fs::remove_file(&link);
+            }
+        }
+    }
+    remove_versioned_aliases(cfg, keg, rack_aliases);
     for old in oldnames
         .iter()
         .cloned()
@@ -834,13 +857,22 @@ fn remove_old_aliases(cfg: &Config, keg: &Keg, aliases: &[String]) {
         remove_alias_symlink(&opt.join(a), &opt_record, false);
         remove_alias_symlink(&linked.join(a), &linked_record, false);
     }
+    remove_versioned_aliases(cfg, keg, aliases);
+}
 
+/// The `opt/<name>@*` half of `Keg#remove_old_aliases`: drop records into this
+/// rack that `aliases` does not list, and any that no longer resolve.
+fn remove_versioned_aliases(cfg: &Config, keg: &Keg, aliases: &[String]) {
+    let opt = cfg.opt_dir();
+    let linked = cfg.linked_kegs();
     let rack = keg.path.parent().map(Path::to_path_buf).unwrap_or_default();
     let versioned_prefix = format!("{}@", keg.name);
     if let Ok(entries) = std::fs::read_dir(&opt) {
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
-            if !name.starts_with(&versioned_prefix) || aliases.contains(&name) {
+            if !name.starts_with(&versioned_prefix)
+                || (aliases.contains(&name) && entry.path().exists())
+            {
                 continue;
             }
             remove_alias_symlink(&opt.join(&name), &rack, true);
@@ -1373,11 +1405,43 @@ mod tests {
         let keg = f.keg("demo", "1.0", &["bin/demo"]);
         optlink(&f.cfg, &keg, &["demo-alias".into()], &["olddemo".into()]).unwrap();
         link(&f.cfg, &keg, &[], LinkOptions::default()).unwrap();
+        std::fs::remove_dir_all(&keg.path).unwrap();
         remove_records(&f.cfg, &keg, &["demo-alias".into()], &["olddemo".into()]).unwrap();
         assert!(!f.cfg.opt_record("demo").exists());
         assert!(!f.cfg.opt_record("demo-alias").is_symlink());
         assert!(!f.cfg.opt_record("olddemo").is_symlink());
         assert!(!f.cfg.linked_record("demo").is_symlink());
+    }
+
+    #[test]
+    fn removing_an_old_keg_keeps_the_current_kegs_aliases() {
+        let f = Fixture::new();
+        let old = f.keg("demo", "1.0", &["bin/demo"]);
+        let new = f.keg("demo", "2.0", &["bin/demo"]);
+        std::fs::write(
+            new.path.join("INSTALL_RECEIPT.json"),
+            br#"{"aliases":["demo-alias","demo@2"],"source":{}}"#,
+        )
+        .unwrap();
+        let aliases = rack_aliases(&f.cfg, "demo");
+        assert_eq!(aliases, ["demo-alias", "demo@2"]);
+        optlink(&f.cfg, &new, &aliases, &[]).unwrap();
+        // Left behind by the old version.
+        make_relative_symlink(&f.cfg.opt_record("demo@1"), &old.path).unwrap();
+
+        std::fs::remove_dir_all(&old.path).unwrap();
+        remove_records(&f.cfg, &old, &aliases, &[]).unwrap();
+        for name in ["demo", "demo-alias", "demo@2"] {
+            assert!(f.cfg.opt_record(name).exists(), "{name} was removed");
+        }
+        assert!(!f.cfg.opt_record("demo@1").is_symlink());
+
+        // A versioned alias goes with the keg it pointed at.
+        std::fs::remove_dir_all(&new.path).unwrap();
+        remove_records(&f.cfg, &new, &aliases, &[]).unwrap();
+        for name in ["demo", "demo-alias", "demo@2"] {
+            assert!(!f.cfg.opt_record(name).is_symlink(), "{name} is left over");
+        }
     }
 
     #[test]

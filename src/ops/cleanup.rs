@@ -203,18 +203,15 @@ fn cleanup_formula(sweeper: &mut Sweeper<'_>, index: &Index, name: &str) {
     };
     for keg in eligible {
         let cfg = sweeper.cfg;
-        let aliases = index
-            .formula(&keg.name)
-            .map(|e| e.aliases)
-            .or_else(|| keg.receipt().ok().map(|r| r.aliases))
-            .unwrap_or_default();
+        let aliases = keg::link::rack_aliases(cfg, &keg.name);
         let oldnames = index
             .formula(&keg.name)
             .map(|e| e.oldnames)
             .unwrap_or_default();
         let path = keg.path.clone();
         sweeper.remove(&path, || {
-            let _ = keg::link::unlink(cfg, &keg, keg::link::LinkOptions::default());
+            // `Cleanup#cleanup_keg` never unlinks: a linked keg is not eligible,
+            // and unlinking would drop the current keg's alias records.
             std::fs::remove_dir_all(&keg.path)?;
             let _ = keg::link::remove_records(cfg, &keg, &aliases, &oldnames);
             let _ = std::fs::remove_dir(cfg.rack(&keg.name));

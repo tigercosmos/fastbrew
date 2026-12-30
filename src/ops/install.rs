@@ -728,8 +728,10 @@ fn discard_unfinished_keg(cfg: &Config, item: &Item) {
     // The aliases come from the formula: there is no receipt to read them from.
     let aliases = &item.formula.aliases;
     let _ = keg::link::unlink_with_aliases(cfg, &keg, aliases, LinkOptions::default());
+    let mut rack_aliases = keg::link::rack_aliases(cfg, item.name());
+    rack_aliases.extend(aliases.iter().cloned());
     let _ = std::fs::remove_dir_all(&keg.path);
-    let _ = keg::link::remove_records(cfg, &keg, aliases, &item.formula.oldnames);
+    let _ = keg::link::remove_records(cfg, &keg, &rack_aliases, &item.formula.oldnames);
     // `remove_dir` only succeeds on an empty rack, which is what we want.
     let _ = std::fs::remove_dir(cfg.rack(item.name()));
 }
