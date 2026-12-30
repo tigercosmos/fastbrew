@@ -183,7 +183,7 @@ fn parses_on_os_blocks_and_service() {
     );
     assert_eq!(
         mac.entry.license_string().as_deref(),
-        Some("(MIT or Apache-2.0)")
+        Some("MIT OR Apache-2.0")
     );
     assert_eq!(
         mac.entry.keg_only().unwrap().0,

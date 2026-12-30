@@ -75,15 +75,17 @@ impl Item {
 /// the caller.
 pub fn deprecate_disable_message(formula: &FormulaEntry) -> Option<String> {
     let status = formula.deprecate_disable()?;
-    let kind = status.kind();
-    let mut message = match status.because.as_deref() {
-        Some(reason) if !reason.is_empty() => {
-            format!("{kind} because it {}!", humanize_reason(reason))
-        }
-        _ => format!("{kind}!"),
+    let kind = if status.disabled {
+        "disabled"
+    } else {
+        "deprecated"
     };
-    if let Some(sentence) = status.date_sentence() {
-        message.push_str(&sentence);
+    let mut message = match status.because.as_deref() {
+        Some(reason) => format!("{kind} because it {}.", humanize_reason(reason)),
+        None => format!("{kind}."),
+    };
+    if let Some(sentence) = &status.date_sentence {
+        message.push_str(sentence);
     }
     if let Some(replacement) = replacement_with_type(
         status.replacement_formula.as_deref(),
@@ -126,10 +128,6 @@ fn humanize_reason(reason: &str) -> String {
 
 /// `FormulaInstaller#prelude_fetch`: refuse a disabled formula, warn about a
 /// deprecated one.
-///
-/// It switches on `DeprecateDisable.type`, which reports `:deprecated` first,
-/// so a formula that `deprecate!` already covered is only warned about even
-/// once its `disable!` date has passed.
 pub fn check_deprecate_disable(formula: &FormulaEntry, force: bool) -> Result<Option<String>> {
     let Some(status) = formula.deprecate_disable() else {
         return Ok(None);
@@ -138,7 +136,7 @@ pub fn check_deprecate_disable(formula: &FormulaEntry, force: bool) -> Result<Op
         return Ok(None);
     };
     let message = format!("{} has been {body}", formula.full_name());
-    if !status.deprecated && !force {
+    if status.disabled && !force {
         return Err(Error::user(message));
     }
     Ok(Some(message))
@@ -599,7 +597,7 @@ mod tests {
         let err = check_deprecate_disable(&f, false).unwrap_err();
         assert_eq!(
             err.to_string(),
-            "demo has been disabled because it is not maintained upstream! It was disabled on 2026-01-01."
+            "demo has been disabled because it is not maintained upstream. It was disabled on 2026-01-01."
         );
         // `--force` downgrades it to a warning.
         assert!(check_deprecate_disable(&f, true).unwrap().is_some());
@@ -614,7 +612,7 @@ mod tests {
         let message = check_deprecate_disable(&f, false).unwrap().unwrap();
         assert_eq!(
             message,
-            "demo has been deprecated because it it moved!\nReplacement:\n  brew install --formula other\n"
+            "demo has been deprecated because it it moved.\nReplacement:\n  brew install --formula other\n"
         );
     }
 

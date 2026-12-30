@@ -47,7 +47,37 @@ pub struct ManifestInfo {
     pub tab: BottleTab,
     pub bottle_size: Option<u64>,
     pub installed_size: Option<u64>,
+    /// The commands the bottle puts on `PATH` (`bin/jq`).
+    pub path_exec_files: Option<Vec<String>>,
     pub path: PathBuf,
+}
+
+impl ManifestInfo {
+    fn new(parsed: ParsedManifest, path: PathBuf) -> ManifestInfo {
+        ManifestInfo {
+            tab: parsed.tab,
+            bottle_size: parsed.bottle_size,
+            installed_size: parsed.installed_size,
+            path_exec_files: parsed.path_exec_files,
+            path,
+        }
+    }
+}
+
+fn manifest_path(cfg: &Config, bottle: &BottleRef) -> PathBuf {
+    cfg.cache_downloads().join(format!(
+        "{}--{}",
+        url_hash(&bottle.manifest_url()),
+        safe_filename(&bottle.manifest_filename())
+    ))
+}
+
+/// The bottle's manifest if an earlier command left a valid one in the cache.
+pub fn cached_manifest(cfg: &Config, bottle: &BottleRef) -> Option<ManifestInfo> {
+    let path = manifest_path(cfg, bottle);
+    let bytes = std::fs::read(&path).ok()?;
+    let parsed = parse_manifest(&bytes, &path, bottle).ok()?;
+    Some(ManifestInfo::new(parsed, path))
 }
 
 /// Download (or reuse) the bottle's manifest and return its metadata.
@@ -64,11 +94,7 @@ pub fn fetch_manifest(cfg: &Config, bottle: &BottleRef, quiet: bool) -> Result<M
         )));
     }
     let url = bottle.manifest_url();
-    let path = cfg.cache_downloads().join(format!(
-        "{}--{}",
-        url_hash(&url),
-        safe_filename(&bottle.manifest_filename())
-    ));
+    let path = manifest_path(cfg, bottle);
 
     if !quiet {
         println!("{}", output::format_ohai(&format!("Downloading {url}")));
@@ -90,12 +116,7 @@ pub fn fetch_manifest(cfg: &Config, bottle: &BottleRef, quiet: bool) -> Result<M
         &path,
         &format!("{}_bottle_manifest--{}", bottle.name, bottle.manifest_tag()),
     )?;
-    Ok(ManifestInfo {
-        tab: parsed.tab,
-        bottle_size: parsed.bottle_size,
-        installed_size: parsed.installed_size,
-        path,
-    })
+    Ok(ManifestInfo::new(parsed, path))
 }
 
 /// Fetch the manifest and cache it once it checks out. Like
@@ -209,6 +230,7 @@ struct ParsedManifest {
     tab: BottleTab,
     bottle_size: Option<u64>,
     installed_size: Option<u64>,
+    path_exec_files: Option<Vec<String>>,
 }
 
 fn is_sha256(hex: &str) -> bool {
@@ -283,6 +305,8 @@ fn parse_manifest(bytes: &[u8], path: &Path, bottle: &BottleRef) -> Result<Parse
         tab,
         bottle_size: number("sh.brew.bottle.size"),
         installed_size: number("sh.brew.bottle.installed_size"),
+        path_exec_files: string("sh.brew.path_exec_files")
+            .map(|files| files.split(',').map(str::to_string).collect()),
     })
 }
 

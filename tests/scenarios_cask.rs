@@ -561,16 +561,18 @@ fn installs_real_casks_end_to_end() {
     let info = env.stdout(&["info", "--cask", "rectangle"]);
     assert!(
         info.starts_with(&format!(
-            "==> rectangle (Rectangle): {rectangle} (auto_updates)\n"
+            "==> rectangle (Rectangle): {rectangle} (auto updates) (Cask)\n"
         )),
         "{info}"
     );
-    assert!(info.contains("\nInstalled\n"), "{info}");
+    assert!(info.contains("\nInstalled (on request)\n"), "{info}");
     assert!(
-        info.contains(&format!("Caskroom/rectangle/{rectangle} (")),
+        info.contains(&format!(
+            "\n==> Installed Versions\nrectangle {rectangle} ("
+        )),
         "{info}"
     );
-    assert!(info.contains("Rectangle.app (App)"), "{info}");
+    assert!(info.contains("\n==> Apps\nRectangle.app\n"), "{info}");
 
     let doc: serde_json::Value =
         serde_json::from_str(&env.stdout(&["info", "--json=v2", "--cask", "rectangle"]))
@@ -2487,13 +2489,13 @@ fn tapping_reading_and_untapping_a_local_tap() {
     // --- the tap's formula is resolvable, by name and by alias ------------
     let formula = env.stdout(&["info", "tiger/local/scenario"]);
     assert!(
-        formula.starts_with("==> tiger/local/scenario: stable 1.0\n"),
+        formula.starts_with("==> tiger/local/scenario: stable 1.0 (Formula)\n"),
         "{formula}"
     );
     assert!(formula.contains("\nTap: tiger/local\n"), "{formula}");
     let aliased = env.stdout(&["info", "tiger/local/scenario-alias"]);
     assert!(
-        aliased.starts_with("==> tiger/local/scenario: stable 1.0\n"),
+        aliased.starts_with("==> tiger/local/scenario: stable 1.0 (Formula)\n"),
         "the alias resolves to the formula it points at:\n{aliased}"
     );
     let search = env.stdout(&["search", "scenario"]);
@@ -2703,13 +2705,18 @@ fn the_cask_lifecycle_from_install_to_uninstall() {
     let info = env.stdout(&["info", "--cask", token]);
     assert!(
         info.starts_with(&format!(
-            "==> fixture/casks/{token} ({token} fixture): 1.0\n"
+            "==> fixture/casks/{token} ({token} fixture): 1.0 (Cask)\n"
         )),
         "{info}"
     );
-    assert!(info.contains("\nInstalled\n"), "{info}");
+    assert!(info.contains("\nInstalled (on request)\n"), "{info}");
+    assert!(
+        info.contains(&format!("fixture/casks/{token} 1.0 (")),
+        "{info}"
+    );
+    assert!(info.contains(&format!("\n==> Apps\n{app}\n")), "{info}");
+    let info = env.stdout(&["info", "--verbose", "--cask", token]);
     assert!(info.contains(&format!("Caskroom/{token}/1.0")), "{info}");
-    assert!(info.contains(&format!("{app} (App)")), "{info}");
 
     // Nothing is outdated while the tap still serves 1.0.
     let plan = env.combined(&["upgrade", "--cask", "--dry-run"]);

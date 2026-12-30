@@ -230,17 +230,21 @@ pub fn is_pinned(cfg: &Config, name: &str) -> bool {
 /// `186KB`, `64.9MB`, `8B`): one decimal place unless it would be a trailing
 /// zero (`Formatter.disk_usage_readable` in `utils/formatter.rb`).
 pub fn disk_usage_readable(bytes: u64) -> String {
-    let units = ["B", "KB", "MB", "GB"];
-    let mut value = bytes as f64;
-    let mut unit = 0;
-    while value >= 1000.0 && unit < units.len() - 1 {
-        value /= 1000.0;
-        unit += 1;
+    let tenth = |size: f64| (size * 10.0).round() / 10.0;
+    let mut size = bytes as f64;
+    let mut unit = "B";
+    for next in ["KB", "MB", "GB"] {
+        if tenth(size) < 1000.0 {
+            break;
+        }
+        size /= 1000.0;
+        unit = next;
     }
-    if ((value * 10.0) as i64) % 10 == 0 {
-        format!("{}{}", value as i64, units[unit])
+    let size = tenth(size);
+    if size.fract() == 0.0 {
+        format!("{size:.0}{unit}")
     } else {
-        format!("{value:.1}{}", units[unit])
+        format!("{size:.1}{unit}")
     }
 }
 
@@ -333,5 +337,8 @@ mod tests {
         assert_eq!(disk_usage_readable(8), "8B");
         assert_eq!(disk_usage_readable(186_010), "186KB");
         assert_eq!(disk_usage_readable(1_235_416), "1.2MB");
+        assert_eq!(disk_usage_readable(26_980_000), "27MB");
+        assert_eq!(disk_usage_readable(21_060_000), "21.1MB");
+        assert_eq!(disk_usage_readable(999_960), "1MB");
     }
 }

@@ -122,6 +122,7 @@ impl FormulaReceipt {
 pub struct CaskReceipt {
     pub homebrew_version: Option<String>,
     pub loaded_from_api: bool,
+    pub loaded_from_internal_api: bool,
     pub uninstall_flight_blocks: bool,
     pub installed_as_dependency: bool,
     pub installed_on_request: bool,

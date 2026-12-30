@@ -263,28 +263,31 @@ fn a_fresh_machine_installs_and_answers_every_query() {
         "{uses}"
     );
 
-    // `info` on an installed formula: the keg line with the linked asterisk
-    // and the receipt's tab line underneath.
-    let info = ok(&sb, &["info", "jq"]);
+    // `info` on an installed formula: the keg and that it is linked, with its
+    // path and the receipt's tab line underneath in `--verbose`.
+    let info = ok(&sb, &["info", "--verbose", "jq"]);
     assert!(
-        info.starts_with(&format!("==> jq: stable {jq_version} (bottled), HEAD\n")),
-        "{info}"
-    );
-    assert!(info.contains("\nInstalled\n"), "{info}");
-    assert!(
-        info.contains(&format!(
-            "{} (20 files, ",
-            keg(&sb, "jq", &jq_version).display()
+        info.starts_with(&format!(
+            "==> jq: stable {jq_version} (bottled), HEAD (Formula)\n"
         )),
         "{info}"
     );
-    assert!(info.contains(") *\n"), "a linked keg is starred:\n{info}");
+    assert!(info.contains("\nInstalled (on request)\n"), "{info}");
+    assert!(
+        info.contains(&format!("\njq {jq_version} (20 files, ")),
+        "{info}"
+    );
+    assert!(info.contains(") [Linked]\n"), "{info}");
+    assert!(
+        info.contains(&keg(&sb, "jq", &jq_version).display().to_string()),
+        "{info}"
+    );
     assert!(
         info.contains("  Poured from bottle using the internal formulae.brew.sh API on "),
         "{info}"
     );
     assert!(
-        info.contains("\n==> Dependencies\nRequired: oniguruma"),
+        info.contains("\n==> Dependencies\nRequired (1): oniguruma"),
         "{info}"
     );
 
@@ -992,9 +995,8 @@ fn a_keg_only_formula_is_installed_but_not_linked() {
     assert!(out.contains("==> libxml2\n"), "{out}");
     assert!(
         out.contains(&format!(
-            "libxml2 is keg-only, which means it was not symlinked into {},\n\
-             because macOS already provides this software and installing another version in\n\
-             parallel can cause all kinds of trouble.",
+            "libxml2 is keg-only because macOS already provides this software.\n\
+             It is not symlinked into {} by default.",
             sb.prefix.display()
         )),
         "{out}"
@@ -1003,15 +1005,14 @@ fn a_keg_only_formula_is_installed_but_not_linked() {
     let info = ok(&sb, &["info", "libxml2"]);
     assert!(info.starts_with("==> libxml2: stable "), "{info}");
     assert!(
-        info.lines().next().unwrap().ends_with(" [keg-only]"),
+        info.lines()
+            .next()
+            .unwrap()
+            .ends_with(" (Formula) [keg-only]"),
         "{info}"
     );
-    // The keg is installed but unlinked, so it gets no asterisk.
-    assert!(info.contains("\nInstalled\n"), "{info}");
-    assert!(
-        !info.contains(") *\n"),
-        "an unlinked keg is not starred:\n{info}"
-    );
+    assert!(info.contains("\nInstalled (on request)\n"), "{info}");
+    assert!(!info.contains("[Linked]"), "the keg is not linked:\n{info}");
 
     // `brew link` refuses without `--force` and still exits 0 (`opoo`).
     let refused = ok(&sb, &["link", "libxml2"]);
@@ -1232,9 +1233,9 @@ fn disabled_formulae_are_refused_and_deprecated_ones_only_warn() {
             continue;
         };
         let usable = entry.bottle_checksum.is_some() && entry.pour_bottle_args.is_none();
-        if status.disabled && !status.deprecated && disabled.is_none() {
+        if status.disabled && disabled.is_none() {
             disabled = Some(entry.name.clone());
-        } else if status.deprecated && deprecated.is_none() && usable {
+        } else if !status.disabled && deprecated.is_none() && usable {
             deprecated = Some(entry.name.clone());
         }
         if disabled.is_some() && deprecated.is_some() {
@@ -1244,7 +1245,6 @@ fn disabled_formulae_are_refused_and_deprecated_ones_only_warn() {
 
     // `--ignore-dependencies` keeps the plan to the named formula, so the
     // scenario does not depend on what its dependencies happen to be.
-    // `DeprecateDisable.type` reports `:deprecated` first, and
     // `FormulaInstaller#prelude_fetch` only refuses a `:disabled` one.
     let name = disabled.expect("the index carries disabled formulae");
     let out = fails(

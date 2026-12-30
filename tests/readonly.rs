@@ -111,10 +111,17 @@ fn shellenv_matches_homebrew() {
 fn info_prints_homebrews_layout() {
     let sandbox = sandbox_or_skip!();
     let out = sandbox.stdout(&["info", "jq"]);
-    let lines: Vec<&str> = out.lines().collect();
+    // The sizes and the dependency count depend on what is cached already.
+    let lines: Vec<&str> = out
+        .lines()
+        .filter(|l| !l.contains(" Size: ") && !l.starts_with("Recursive Runtime"))
+        .collect();
     assert_eq!(
         lines[0],
-        format!("==> jq: stable {} (bottled), HEAD", api_pkg_version("jq"))
+        format!(
+            "==> jq: stable {} (bottled), HEAD (Formula)",
+            api_pkg_version("jq")
+        )
     );
     assert_eq!(
         lines[1],
@@ -128,7 +135,11 @@ fn info_prints_homebrews_layout() {
     );
     assert_eq!(lines[5], "License: MIT");
     assert_eq!(lines[6], "==> Dependencies");
-    assert_eq!(lines[7], "Required: oniguruma");
+    assert_eq!(lines[7], "Required (1): oniguruma");
+    assert_eq!(
+        lines[8..],
+        ["==> Options", "--HEAD", "\tInstall HEAD version"]
+    );
 
     // `abv` is Homebrew's alias for `info`.
     assert_eq!(sandbox.stdout(&["abv", "jq"]), out);
@@ -164,15 +175,24 @@ fn info_shows_installed_kegs_and_the_upgrade_arrow() {
     let out = sandbox.stdout(&["info", "jq"]);
     assert!(
         out.starts_with(&format!(
-            "==> jq: {installed} → stable {current} (bottled), HEAD\n"
+            "==> jq: {installed} → stable {current} (bottled), HEAD (Formula)\n"
         )),
         "{out}"
     );
-    assert!(out.contains("\nInstalled\n"), "{out}");
+    assert!(out.contains("\nInstalled (on request)\n"), "{out}");
+    assert!(
+        out.contains(&format!(
+            "\n==> Installed Versions\njq {installed} → {current} ("
+        )),
+        "{out}"
+    );
+    assert!(out.contains(") [Linked]\n"), "{out}");
+    assert!(!out.contains("Poured from bottle"), "{out}");
+
+    // `--verbose` adds where each keg is and how it got there.
+    let out = sandbox.stdout(&["info", "--verbose", "jq"]);
     let keg = sandbox.prefix.join(format!("Cellar/jq/{installed}"));
-    assert!(out.contains(&format!("{} (", keg.display())), "{out}");
-    // Linked kegs are marked with a trailing asterisk.
-    assert!(out.contains(") *\n"), "{out}");
+    assert!(out.contains(&keg.display().to_string()), "{out}");
     assert!(
         out.contains("  Poured from bottle using the internal formulae.brew.sh API on "),
         "{out}"
@@ -303,7 +323,7 @@ fn info_cask_prints_artifacts_with_resolved_paths() {
     assert!(out.status.success());
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(text.starts_with("==> ghostty (Ghostty): "), "{text}");
-    assert!(text.contains(" (auto_updates)\n"), "{text}");
+    assert!(text.contains(" (auto updates) (Cask)\n"), "{text}");
     assert!(text.contains("\nNot installed\n"), "{text}");
     assert!(
         text.contains(
@@ -312,11 +332,11 @@ fn info_cask_prints_artifacts_with_resolved_paths() {
         "{text}"
     );
     assert!(
-        text.contains("\n==> Artifacts\nGhostty.app (App)\n"),
+        text.contains("\n==> Apps\nGhostty.app\n==> Manpages\n"),
         "{text}"
     );
     assert!(
-        text.contains("/Applications/Ghostty.app/Contents/Resources/man/man1/ghostty.1 (Manpage)"),
+        text.contains("\n/Applications/Ghostty.app/Contents/Resources/man/man1/ghostty.1\n"),
         "{text}"
     );
 
@@ -377,13 +397,16 @@ fn list_reports_fake_kegs() {
     assert_eq!(doc["formulae"][0]["linked_version"], jq_version.as_str());
     assert_eq!(doc["casks"].as_array().unwrap().len(), 0);
 
-    let out = sandbox.run(&["list", "nosuchformula"]);
-    assert_eq!(out.status.code(), Some(1));
-    assert!(
-        String::from_utf8_lossy(&out.stderr).contains("Error: No such keg:"),
-        "{:?}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    // A formula that is not installed, and a name nothing has.
+    for (name, error) in [
+        ("hello", "Error: No such keg:"),
+        ("nosuchformula", "Error: No available formula with the name"),
+    ] {
+        let out = sandbox.run(&["list", name]);
+        assert_eq!(out.status.code(), Some(1));
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains(error), "{stderr:?}");
+    }
 }
 
 #[test]
