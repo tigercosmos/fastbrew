@@ -6,6 +6,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use super::requirement::{Requirement, is_requirement, parse_requirement};
 use super::sym;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -196,6 +197,14 @@ impl FormulaEntry {
         self.stable_dependencies
             .iter()
             .filter_map(parse_dependency)
+            .collect()
+    }
+
+    /// What the stable build needs from the machine itself.
+    pub fn requirements(&self) -> Vec<Requirement> {
+        self.stable_dependencies
+            .iter()
+            .filter_map(parse_requirement)
             .collect()
     }
 
@@ -471,7 +480,7 @@ where
     })
 }
 
-fn parse_tag(s: &str) -> Option<DependencyTag> {
+pub(super) fn parse_tag(s: &str) -> Option<DependencyTag> {
     match sym(s) {
         "build" => Some(DependencyTag::Build),
         "test" => Some(DependencyTag::Test),
@@ -483,14 +492,18 @@ fn parse_tag(s: &str) -> Option<DependencyTag> {
 }
 
 /// `"name"` | `{"name": ":build"}` | `{"name": [":build", ":test"]}`.
+/// `None` for a requirement (`":macos"`), which names no formula.
 pub fn parse_dependency(v: &Value) -> Option<Dependency> {
     match v {
-        Value::String(s) => Some(Dependency {
+        Value::String(s) if !is_requirement(s) => Some(Dependency {
             name: s.clone(),
             tags: vec![],
         }),
         Value::Object(map) => {
             let (name, tags) = map.iter().next()?;
+            if is_requirement(name) {
+                return None;
+            }
             let tags = match tags {
                 Value::String(s) => parse_tag(s).into_iter().collect(),
                 Value::Array(a) => a

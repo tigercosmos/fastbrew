@@ -94,7 +94,8 @@ bottle_manifest_checksum (every entry with a bottle_checksum, since Homebrew 7; 
 bottle_cellar 3804: ":any" (2788) or "/opt/homebrew/Cellar" (1016). ABSENT MEANS ":any_skip_relocation" (4794).
 bottle_tag 1137: ":all" or an older tag like ":arm64_sequoia" when the bottle for this platform is served under another tag.
 bottle_rebuild 1669 (integer > 0), revision 1190 (integer > 0), version_scheme 126,
-stable_dependencies 7337: [ "name" | {"name": ":build"} | {"name": ":test"} | {"name": [":build", ":test"]} | {"name": ":optional"|":recommended"} ],
+stable_dependencies 7337: [ "name" | {"name": ":build"} | {"name": ":test"} | {"name": [":build", ":test"]} | {"name": ":optional"|":recommended"} | requirement ],
+  # requirement: a symbol in place of the name. ":linux" | ":macos" | ":xcode" | {":macos": [":ventura"]} | {":maximum_macos": [":sequoia", ":build"]} | {":arch": [":arm64"]} | {":xcode": ["15.0", ":build"]} (version first, then tags). Never a formula name: Homebrew refuses to install when a runtime one is not satisfied.
 head_dependencies 7402 (same shape),
 stable_uses_from_macos 1811: [ ["name"] | ["name", {":since": ":sequoia"}] | [{"name": ":build"}] | [{"name": ":build"}, {":since": ..}] ],
 head_uses_from_macos 1819,

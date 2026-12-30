@@ -443,7 +443,11 @@ fn build_plan(
     // the requested item.
     for (root, action) in &wanted {
         let root_name = root.full_name();
-        for entry in plan::dependency_closure(cfg, index, root, opts.ignore_dependencies)? {
+        let dependencies = plan::dependency_closure(cfg, index, root, opts.ignore_dependencies)?;
+        if !opts.ignore_dependencies {
+            plan::check_requirements(cfg, root, &dependencies)?;
+        }
+        for entry in dependencies {
             let Some(dep_action) = plan::dependency_action(cfg, &entry) else {
                 continue;
             };

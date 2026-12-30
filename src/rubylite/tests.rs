@@ -283,7 +283,10 @@ fn parses_formula_without_explicit_version() {
     );
     assert_eq!(f.entry.license_string().as_deref(), Some("MIT"));
     // `depends_on macos: :sequoia` is a requirement, not a dependency.
-    assert!(f.entry.stable_dependencies.is_empty());
+    assert!(f.entry.dependencies().is_empty());
+    let requirements = f.entry.requirements();
+    assert_eq!(requirements.len(), 1);
+    assert_eq!(requirements[0].display(), "macOS >= 15");
     assert!(f.has_install_method);
     let caveats = f.entry.caveats.clone().unwrap();
     assert!(

@@ -194,6 +194,44 @@ pub fn bottle_for(cfg: &Config, formula: &FormulaEntry) -> Option<BottleRef> {
     })
 }
 
+/// `FormulaInstaller#check_requirements`: `root` and everything it runs with
+/// must be able to run on this machine.
+///
+/// Build requirements are left to the Ruby `brew`, which does the building.
+pub fn check_requirements(
+    cfg: &Config,
+    root: &FormulaEntry,
+    dependencies: &[FormulaEntry],
+) -> Result<()> {
+    let mut messages = Vec::new();
+    for formula in std::iter::once(root).chain(dependencies) {
+        for requirement in formula.requirements() {
+            if !requirement.is_required()
+                || requirement.is_satisfied()
+                || (requirement.is_maximum_macos() && is_satisfied(cfg, formula))
+            {
+                continue;
+            }
+            messages.push(format!(
+                "{}: {}",
+                formula.full_name(),
+                requirement.message()
+            ));
+        }
+    }
+    if messages.is_empty() {
+        return Ok(());
+    }
+    for message in &messages {
+        eprintln!("{}", message.trim_end_matches('\n'));
+    }
+    Err(Error::user(if messages.len() == 1 {
+        "An unsatisfied requirement failed this build."
+    } else {
+        "Unsatisfied requirements failed this build."
+    }))
+}
+
 /// `FormulaInstaller#pour_bottle?`, minus the build-time options fastbrew does
 /// not support. An `Err(NeedsDelegation)` means the Ruby `brew` must take over.
 pub fn require_bottle(cfg: &Config, formula: &FormulaEntry) -> Result<BottleRef> {

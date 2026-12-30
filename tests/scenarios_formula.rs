@@ -1296,6 +1296,40 @@ fn disabled_formulae_are_refused_and_deprecated_ones_only_warn() {
     );
 }
 
+/// The index lists `depends_on :macos` and friends among the dependencies.
+#[test]
+fn requirements_are_checked_and_never_looked_up_as_formulae() {
+    let sb = sandbox_or_skip!();
+    let index = api_index().expect("the index is loaded");
+    let find = |symbol: &str, bottled: bool| {
+        index
+            .all_formulae()
+            .into_iter()
+            .find(|f| {
+                f.stable_dependencies.iter().any(|dep| dep == symbol)
+                    && f.has_bottle() == bottled
+                    && f.disable_args.is_none()
+                    && f.pour_bottle_args.is_none()
+            })
+            .map(|f| f.name.clone())
+            .unwrap_or_else(|| panic!("the index has a formula that needs {symbol}"))
+    };
+
+    let name = find(":macos", true);
+    let out = ok(&sb, &["install", "--dry-run", &name]);
+    assert!(out.contains("==> Would install"), "{out}");
+    let out = ok(&sb, &["deps", &name]);
+    assert!(!out.contains(":macos"), "{out}");
+
+    let name = find(":linux", false);
+    let out = fails(&sb, &["install", "--dry-run", &name]);
+    assert!(
+        out.contains(&format!("{name}: Linux is required for this software.")),
+        "{out}"
+    );
+    assert!(out.contains("failed this build."), "{out}");
+}
+
 #[test]
 fn conflicting_formulae_are_refused() {
     let sb = sandbox_or_skip!();
