@@ -240,7 +240,7 @@ indent, key order as below; keys `built_prefix`, `padded_prefix`,
   "compiler": "clang",
   "aliases": [],
   "runtime_dependencies": [
-    {"full_name": "oniguruma", "version": "6.9.10", "revision": 0, "bottle_rebuild": 0, "pkg_version": "6.9.10", "declared_directly": true}
+    {"full_name": "oniguruma", "version": "6.9.10", "revision": 0, "bottle_rebuild": 0, "pkg_version": "6.9.10", "declared_directly": true, "compatibility_version": 1}
   ],
   "source": {
     "spec": "stable",
@@ -264,7 +264,10 @@ Homebrew 6's `Tab#to_json` dropped it (`tab.rb` calls it "the long-removed
 Receipts from Homebrew 4 and 5 still carry it, so it is read and preserved
 when an old receipt is rewritten. `runtime_dependencies` lists the full
 transitive runtime closure in dependency order, `declared_directly` true for
-direct deps, each with the installed pkg_version. `homebrew_version`: use the
+direct deps, each with the installed pkg_version. Homebrew 7 adds each
+dependency's `compatibility_version` from its formula, omitted when the formula
+sets none; `source.versions.compatibility_version` stays null for a poured
+keg. `homebrew_version`: use the
 Homebrew version fastbrew emulates (constant, currently `6.0.22`); do not
 append text, Homebrew parses it as a `Version`. `time` is install time in
 seconds. `source.path` is the API file path. `installed_on_request` is false

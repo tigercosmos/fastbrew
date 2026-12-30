@@ -98,6 +98,7 @@ fn parses_versioned_formula() {
     assert_eq!(f.entry.stable_version.as_deref(), Some("3.14.2"));
     assert_eq!(f.entry.revision, 1);
     assert_eq!(f.entry.version_scheme, 2);
+    assert_eq!(f.entry.compatibility_version, Some(1));
     assert_eq!(f.entry.pkg_version(), "3.14.2_1");
     assert_eq!(f.entry.license_string().as_deref(), Some("Python-2.0"));
 

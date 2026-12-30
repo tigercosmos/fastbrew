@@ -319,6 +319,10 @@ fn installs_jq_with_its_dependency_and_writes_homebrew_receipts() {
     assert_eq!(runtime[0]["declared_directly"], true);
     assert_eq!(runtime[0]["pkg_version"], onig_version.as_str());
     assert!(runtime[0].get("bottle_rebuild").is_some(), "{runtime:?}");
+    assert!(
+        runtime[0]["compatibility_version"].is_u64(),
+        "oniguruma declares a compatibility_version: {runtime:?}"
+    );
     // `built_on` comes from the bottle, not from this machine.
     assert_eq!(jq["built_on"]["os"], "Macintosh");
 

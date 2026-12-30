@@ -170,7 +170,7 @@ pub fn runtime_dependencies(
                 bottle_rebuild: Some(entry.bottle_rebuild),
                 pkg_version,
                 declared_directly: declared.contains(&name),
-                compatibility_version: None,
+                compatibility_version: entry.compatibility_version.map(Into::into),
             })
         })
         .collect()

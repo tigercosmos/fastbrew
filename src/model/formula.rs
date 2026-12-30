@@ -30,6 +30,8 @@ pub struct FormulaEntry {
     pub head_url_args: Vec<Value>,
     pub revision: u32,
     pub version_scheme: u32,
+    /// `compatibility_version N`: raised when dependents must be rebuilt.
+    pub compatibility_version: Option<u32>,
     pub bottle_checksum: Option<String>,
     /// SHA-256 of this bottle's own OCI manifest (Homebrew 7).
     pub bottle_manifest_checksum: Option<String>,

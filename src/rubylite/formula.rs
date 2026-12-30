@@ -317,6 +317,10 @@ impl Parser<'_> {
                 self.entry.version_scheme =
                     args.first().and_then(RValue::as_int).unwrap_or(0) as u32
             }
+            "compatibility_version" => {
+                self.entry.compatibility_version =
+                    args.first().and_then(RValue::as_int).map(|v| v as u32)
+            }
             "depends_on" => {
                 if let Some(v) = depends_on_json(&args) {
                     self.entry.stable_dependencies.push(v);

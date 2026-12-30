@@ -6,6 +6,7 @@ class PythonAT314 < Formula
   license "Python-2.0"
   revision 1
   version_scheme 2
+  compatibility_version 1
 
   livecheck do
     url "https://www.python.org/ftp/python/"
