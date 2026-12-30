@@ -163,8 +163,8 @@ pub fn built_on_for_host() -> Value {
         "os": host.system_name(),
         "os_version": host.os_version_string(),
         "cpu_family": "dunno",
-        "xcode": "",
-        "clt": "",
+        "xcode": crate::platform::xcode_version(),
+        "clt": crate::platform::clt_version(),
         "preferred_perl": "5.34",
     })
 }

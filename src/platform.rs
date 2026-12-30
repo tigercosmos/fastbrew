@@ -243,9 +243,12 @@ impl Host {
         if self.linux { "Linux" } else { "Macintosh" }
     }
 
-    /// `os_version` as written into receipts (`macOS 26`).
+    /// `os_version` as written into receipts: `HOMEBREW_OS_VERSION`, the
+    /// product version without its last component (`macOS 26.4` for 26.4.1,
+    /// `macOS 26` for 26.4).
     pub fn os_version_string(&self) -> String {
         match self.macos {
+            Some(v) if v.patch > 0 => format!("macOS {}.{}", v.major, v.minor),
             Some(v) => format!("macOS {}", v.major),
             None => "Linux".to_string(),
         }
@@ -265,6 +268,21 @@ pub fn xcode_version() -> Option<String> {
         .get("CFBundleShortVersionString")?
         .as_string()
         .map(str::to_string)
+}
+
+/// `MacOS::CLT.version`, from the installer receipt `pkgutil` reads.
+pub fn clt_version() -> Option<String> {
+    if !std::path::Path::new("/Library/Developer/CommandLineTools/usr/bin/clang").exists() {
+        return None;
+    }
+    ["/Library/Apple/System/Library/Receipts", "/var/db/receipts"]
+        .iter()
+        .find_map(|dir| {
+            let path = format!("{dir}/com.apple.pkg.CLTools_Executables.plist");
+            let receipt = plist::Value::from_file(path).ok()?;
+            let version = receipt.as_dictionary()?.get("PackageVersion")?;
+            version.as_string().map(str::to_string)
+        })
 }
 
 fn detect_macos_version() -> Option<MacOsVersion> {
@@ -312,6 +330,21 @@ mod tests {
             "x86_64_linux"
         );
         assert!(BottleTag::parse("all").unwrap().is_all());
+    }
+
+    #[test]
+    fn receipt_os_versions() {
+        let text = |version: &str| {
+            Host {
+                arch: Arch::Arm64,
+                macos: MacOsVersion::parse(version),
+                linux: false,
+            }
+            .os_version_string()
+        };
+        assert_eq!(text("26.4.1"), "macOS 26.4");
+        assert_eq!(text("26.4"), "macOS 26");
+        assert_eq!(text("27.0"), "macOS 27");
     }
 
     #[test]
