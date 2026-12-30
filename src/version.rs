@@ -116,7 +116,19 @@ impl Token {
             // `StringToken#<=>` inverts `NullToken#<=>` here, which is what
             // keeps `1.2.3alpha < 1.2.3` while `1.2.3-p34 > 1.2.3`.
             Token::Null => Token::Null.cmp(self).reverse(),
-            o => me.cmp(o.text().unwrap_or_default()),
+            o => {
+                // The unsuffixed release separates pre-releases from lettered
+                // patches.
+                if std::mem::discriminant(self) != std::mem::discriminant(o) {
+                    if Token::Null.cmp(self) == Ordering::Greater {
+                        return Ordering::Less;
+                    }
+                    if Token::Null.cmp(o) == Ordering::Greater {
+                        return Ordering::Greater;
+                    }
+                }
+                me.cmp(o.text().unwrap_or_default())
+            }
         }
     }
 }
@@ -177,6 +189,30 @@ impl Ord for Token {
 fn parse_digits(s: &str) -> u128 {
     // Ruby integers are arbitrary precision; saturate instead of overflowing.
     s.parse::<u128>().unwrap_or(u128::MAX)
+}
+
+/// `/\Ar\d+([ab])(?![a-z])(\d*)/i`: the series letter and revision of an
+/// Erlang/OTP version such as `R15B01`.
+fn erlang_series(s: &str) -> Option<(String, u128)> {
+    let b = s.as_bytes();
+    if !eq_ignore_case(b, 0, "r") {
+        return None;
+    }
+    let digits = digits_len(b, 1);
+    let at = 1 + digits;
+    let letter = b.get(at)?.to_ascii_uppercase();
+    if digits == 0 || !matches!(letter, b'A' | b'B') {
+        return None;
+    }
+    if b.get(at + 1).is_some_and(u8::is_ascii_alphabetic) {
+        return None;
+    }
+    let revision = digits_len(b, at + 1);
+    let revision = match revision {
+        0 => 0,
+        n => parse_digits(&s[at + 1..at + 1 + n]),
+    };
+    Some(((letter as char).to_string(), revision))
 }
 
 /// Port of `Version::SCAN_PATTERN`: scan the string for tokens, trying the
@@ -328,6 +364,18 @@ impl Version {
         scan_tokens(&self.raw)
     }
 
+    /// `Version#tokens(for_comparison: true)`: `R16B-2` is revision 0 of
+    /// Erlang/OTP series B, followed by patch 2.
+    fn comparison_tokens(&self) -> Vec<Token> {
+        let mut tokens = self.tokens();
+        if let Some((series, revision)) = erlang_series(&self.raw)
+            && tokens.len() > 2
+        {
+            tokens.splice(2..3, [Token::Str(series), Token::Num(revision)]);
+        }
+        tokens
+    }
+
     /// `Version#major`.
     pub fn major(&self) -> Option<Token> {
         self.tokens().into_iter().next()
@@ -429,11 +477,11 @@ impl Ord for Version {
             (false, false) => {}
         }
 
-        let ltokens = self.tokens();
-        let rtokens = other.tokens();
+        let ltokens = self.comparison_tokens();
+        let rtokens = other.comparison_tokens();
         let max = ltokens.len().max(rtokens.len());
         let (mut l, mut r) = (0usize, 0usize);
-        while l < max {
+        while l < max || r < max {
             let a = ltokens.get(l).unwrap_or(&Token::Null);
             let b = rtokens.get(r).unwrap_or(&Token::Null);
             let ord = a.cmp(b);
@@ -773,6 +821,37 @@ mod tests {
 
     fn v(s: &str) -> Version {
         Version::new(s)
+    }
+
+    #[test]
+    fn orders_pre_releases_and_lettered_releases_both_ways() {
+        // `version_spec.rb`, Homebrew 7.
+        for chain in [
+            "1alpha 1beta 1 1a",
+            "1.2.3alpha 1.2.3 1.2.3a",
+            "1.2.3alpha3 1.2.3alpha4 1.2.3alpha5 1.2.3alpha10",
+            "1.2.3alpha4 1.2.3beta2 1.2.3rc3 1.2.3 1.2.3-p34",
+            "1.2.3pre8 1.2.3pre9 1.2.3pre10",
+            "1.2.3alpha2 1.2.3alpha4 1.2.3beta3 1.2.3beta5 1.2.3pre3 1.2.3rc2 1.2.3 1.2.3-p2",
+            "1.1.1-pre9 1.1.1 1.1.1a",
+            "1.3.9rc1 1.3.9rc2 1.3.9rc3 1.3.9 1.3.9a 1.3.9b 1.3.9c 1.3.9d 1.3.9e",
+            "R16 R16a R16A01 R16b R16B-2 R16B01 R16b02 R16B03.0",
+            "1.0rc1 1.0.0",
+        ] {
+            let versions: Vec<&str> = chain.split(' ').collect();
+            for (i, older) in versions.iter().enumerate() {
+                for newer in &versions[i + 1..] {
+                    assert_eq!(v(older).cmp(&v(newer)), Ordering::Less, "{older} < {newer}");
+                    assert_eq!(
+                        v(newer).cmp(&v(older)),
+                        Ordering::Greater,
+                        "{newer} > {older}"
+                    );
+                }
+            }
+        }
+        assert_eq!(v("R16B").cmp(&v("R16B00")), Ordering::Equal);
+        assert_eq!(v("1.2").cmp(&v("1.2.0")), Ordering::Equal);
     }
 
     #[test]

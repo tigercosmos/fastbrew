@@ -515,8 +515,11 @@ this order, case-insensitive): `alpha[0-9]*|a[0-9]+`, `beta[0-9]*|b[0-9]+`,
 token by token; a missing token is the null token; numeric 0 equals null;
 numeric vs non-numeric: the numeric side wins if it is greater than null,
 otherwise skip it; alpha < beta < pre < rc < patch/post; composite tokens
-compare their numeric suffix; string tokens compare lexically and are less
-than numeric tokens. `HEAD` versions are greater than everything. Equal
+compare their numeric suffix; two string tokens of the same kind compare
+lexically and are less than numeric tokens. Homebrew 7 compares tokens of
+different kinds through the null token, so `1.0rc1` < `1.0` < `1.0a`-style
+letter patches hold in both directions, and reads an Erlang release
+(`R16B-2`) as a series and a number. `HEAD` versions are greater than everything. Equal
 version strings are equal without tokenizing. `PkgVersion` is
 `<version>[_<revision>]`, compared by version then revision. A formula is
 outdated when, for the latest installed keg, either the API `version_scheme`
