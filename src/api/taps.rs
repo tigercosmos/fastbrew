@@ -463,8 +463,8 @@ end
         let file = tap.path(&cfg).join("Formula/foo.rb");
         std::fs::write(&file, FOO.replace("foo-1.0", "foo-2.0")).unwrap();
         // Make the mtime differ even on a coarse clock.
-        filetime::set_file_mtime(&file, filetime::FileTime::from_unix_time(1_800_000_000, 0))
-            .unwrap();
+        let later = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_800_000_000);
+        crate::fsutil::set_mtime(&file, later).unwrap();
 
         let meta = load_tap(&cfg, &tap, &tag());
         assert_eq!(

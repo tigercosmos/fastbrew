@@ -235,7 +235,7 @@ fn http_date(t: SystemTime) -> String {
 }
 
 fn touch_now(path: &Path) {
-    let _ = filetime::set_file_mtime(path, filetime::FileTime::now());
+    let _ = crate::fsutil::set_mtime(path, std::time::SystemTime::now());
 }
 
 fn atomic_replace(target: &Path, data: &[u8]) -> Result<()> {
@@ -276,7 +276,8 @@ mod tests {
         std::fs::write(&f, b"hi").unwrap();
         assert!(skip_download(&f, Some(600)));
         assert!(!skip_download(&f, None));
-        filetime::set_file_mtime(&f, filetime::FileTime::from_unix_time(1_000_000, 0)).unwrap();
+        let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000);
+        crate::fsutil::set_mtime(&f, old).unwrap();
         assert!(!skip_download(&f, Some(600)));
     }
 

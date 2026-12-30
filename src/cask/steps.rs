@@ -336,7 +336,7 @@ fn run_install_step(ctx: &StepContext<'_>, step: &Step) -> Result<()> {
             if !path.exists() {
                 std::fs::File::create(&path)?;
             } else {
-                filetime::set_file_mtime(&path, filetime::FileTime::now())?;
+                crate::fsutil::set_mtime(&path, std::time::SystemTime::now())?;
             }
         }
         "move" => {

@@ -1091,8 +1091,8 @@ fn private_cache() -> Option<tempfile::TempDir> {
     std::fs::create_dir_all(api.parent()?).ok()?;
     std::fs::copy(seed, &api).ok()?;
     // Keep the source mtime: `update` sends it as `If-Modified-Since`.
-    let mtime = filetime::FileTime::from_last_modification_time(&std::fs::metadata(seed).ok()?);
-    filetime::set_file_mtime(&api, mtime).ok()?;
+    let mtime = std::fs::metadata(seed).ok()?.modified().ok()?;
+    fastbrew::fsutil::set_mtime(&api, mtime).ok()?;
     Some(dir)
 }
 
@@ -1186,7 +1186,7 @@ fn auto_update_runs_before_install_unless_it_is_turned_off() {
     );
     let stale = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
     let set_stale = || {
-        filetime::set_file_mtime(&marker, filetime::FileTime::from_system_time(stale)).unwrap();
+        fastbrew::fsutil::set_mtime(&marker, stale).unwrap();
     };
     let mtime = || std::fs::metadata(&marker).unwrap().modified().unwrap();
 

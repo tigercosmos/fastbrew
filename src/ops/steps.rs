@@ -310,7 +310,7 @@ fn run_step(ctx: &StepContext<'_>, step: &Step) -> Result<()> {
                 std::fs::create_dir_all(parent)?;
             }
             if path.exists() {
-                filetime::set_file_mtime(&path, filetime::FileTime::now())?;
+                crate::fsutil::set_mtime(&path, std::time::SystemTime::now())?;
             } else {
                 std::fs::File::create(&path)?;
             }

@@ -521,7 +521,6 @@ dependencies = [
  "clap",
  "crossbeam-channel",
  "dirs",
- "filetime",
  "flate2",
  "glob",
  "goblin",

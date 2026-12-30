@@ -11,6 +11,7 @@ pub mod config;
 pub mod delegate;
 pub mod deps;
 pub mod error;
+pub mod fsutil;
 pub mod keg;
 pub mod model;
 pub mod ops;

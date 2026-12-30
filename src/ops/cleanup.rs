@@ -768,7 +768,7 @@ mod tests {
         assert!(is_older_than(&path, 0), "days: 0 means everything");
         assert!(!is_older_than(&path, 1));
         let old = SystemTime::now() - Duration::from_secs(40 * 86_400);
-        filetime::set_file_mtime(&path, filetime::FileTime::from_system_time(old)).unwrap();
+        crate::fsutil::set_mtime(&path, old).unwrap();
         // ctime cannot be moved back, so a freshly created file is never
         // pruned by age alone, exactly like Homebrew's `prune?`.
         assert!(!is_older_than(&path, 30));
