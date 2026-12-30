@@ -193,13 +193,19 @@ Cache naming (shared with Homebrew):
   `Warning:` and skips that rack, the way `Cleanup#cleanup_keg` skips a keg it
   cannot remove, then carries on with the rest of the run. A `--dry-run` of any
   of them writes nothing and takes no lock. The install path releases its locks
-  before its final `brew cleanup <formula>` step, which takes them again.
+  before its final cleanup step, which takes them again.
 
   `cleanup` also removes the extraction staging directories
   `$CELLAR/<name>/.fastbrew-<uuid>` that a killed install leaves behind, and
   the rack with them when nothing else is in it. Homebrew unpacks elsewhere
   and has no equivalent. The sweep holds the rack's formula lock, so a
   running install keeps its own staging directory.
+
+- Download locks (Homebrew 7): `$PREFIX/var/homebrew/locks/<file name>.download.lock`
+  is held while `<file name>` is written, where the file is the `.incomplete`
+  one of a cached download or the target of an API file. A second process
+  waits for it, up to three minutes. `cleanup` skips an `.incomplete` file
+  whose lock is held.
 
 - Reinstall backup: a pour that replaces a keg moves it to
   `$CELLAR/<name>/<pkg_version>.reinstall` and keeps it until the install has
@@ -353,6 +359,14 @@ does not matter.
   When `<dst>` resolves into another keg the middle paragraph is `is a symlink belonging to <other>. You can unlink it:` / `  brew unlink <other>` instead. `--overwrite` deletes the destination first; a destination covered by `link_overwrite_paths` is moved to `$CACHE/Backup/<path relative to the prefix>` and restored if the link fails. Roll back links created so far on failure.
 - A conflicting symlink that an installed cask owns is replaced instead (Homebrew 7), with a trailing `Overwrote symlinks from the <token> cask:` warning that names `brew unlink --formula <name> && brew link --cask <token>`; a failed link puts it back.
 - Removing a keg while another version stays installed keeps `opt/<alias>` and `opt/<name>@N` records that still resolve; only dangling ones go (`Keg#uninstall`, `Keg#remove_old_aliases`). `cleanup` never unlinks.
+- Which kegs `cleanup` removes (`Formula#eligible_kegs_for_cleanup`), over the racks of every name the formula may have, compared by version scheme and then version:
+  - The latest version is installed: every keg older than it. For a formula loaded for its HEAD spec that is every keg but the newest HEAD one, and all HEAD kegs of the same age stay with it.
+  - It is not installed, but the rack holds more than one version (Homebrew 7): every keg older than the newest one with a receipt. A keg without a receipt never goes.
+  - A linked keg, a pinned one, and one whose `.keepme` file names an existing path always stay. `cleanup <formula>` says so: `Warning: Skipping (old) <keg> due to it being linked` (or `pinned`), `Warning: Skipping <keg> as it is needed by <path>`, and `Warning: Skipping <name>: most recent version <version> not installed` when nothing can be judged.
+  - DIFFERENCE: a keg whose receipt cannot be parsed keeps its whole formula, with a warning.
+- Which downloads `cleanup` removes (`cleanup/stale_packages.rb`): everything older than `HOMEBREW_CLEANUP_MAX_AGE_DAYS` or `--prune`; a bottle of a version that is neither current nor kept in the Cellar, or for another system or rebuild; a bottle manifest when its bottle goes, and not before; a cask download of another version than the current one. `-s` adds the downloads of the current version of what is not installed, `$CACHE/api-source`, and the API files of other systems. The language package manager caches (`cargo_cache`, `pip_cache`, ...) go whole, except that `npm_cache` and `pnpm_cache` lose only files past the age limit. A file in `downloads` goes with its last symlink. `cleanup` leaves the Caskroom alone; only its broken symlinks go.
+- After an install, upgrade or reinstall the same rules run for the named packages, under one `==> Cleanup` heading that is printed only when something goes, and for everything when `$CACHE/.cleaned` is more than `HOMEBREW_CLEANUP_PERIODIC_FULL_DAYS` (30) days old. `HOMEBREW_NO_INSTALL_CLEANUP` turns both off; `HOMEBREW_NO_CLEANUP_FORMULAE` protects formulae and what they depend on.
+- DIFFERENCE: fastbrew does not clean what only the Ruby `brew` creates: portable Ruby, `bootsnap`, and entries of the `linkage` database.
 - `unlink` removes every symlink in the prefix that resolves into the keg and prunes empty directories, then removes the linked record. Info files are unregistered with `install-info --delete`.
 
 Keg-only reasons text: `:versioned_formula` -> "this is an alternate version of another formula"; `:provided_by_macos` -> "macOS already provides this software and installing another version in\nparallel can cause all kinds of trouble"; `:shadowed_by_macos` -> "macOS provides similar software and installing this software in\nparallel can cause all kinds of trouble"; a string is used verbatim. Caveat text: `<name> is keg-only, which means it was not symlinked into <prefix>,\nbecause <reason>.` followed by PATH / LDFLAGS / CPPFLAGS / PKG_CONFIG_PATH hints when `bin`, `lib`, `include`, `lib/pkgconfig` exist.
@@ -648,10 +662,9 @@ To uninstall the installed formula, run:
 The verb and the hint name the command (`install`, `reinstall`, `upgrade`,
 `uninstall`, `link`, `unlink`, `pin`, `unpin`, `postinstall`). `fetch` is not
 checked: it only downloads. A bare name keeps Homebrew's behavior of acting on
-whatever the rack holds. Uninstall prints `Uninstalling /opt/homebrew/Cellar/hello/2.12.3... (8 files, 186KB)`, and `--force` prints the rack's *name*: `Uninstalling hello... (8 files, 186KB)`. Dependents block: `Error: Refusing to uninstall /opt/homebrew/Cellar/oniguruma/6.9.10\nbecause it is required by jq, which is currently installed.\nYou can override this and force removal with:\n  brew uninstall --ignore-dependencies oniguruma`.
+whatever the rack holds. Uninstall prints `Uninstalling /opt/homebrew/Cellar/hello/2.12.3... (8 files, 186KB)`, and `--force` prints the rack's *name*: `Uninstalling hello... (8 files, 186KB)`. A version left behind is reported as `<name> <versions> is|are still installed.` with the `--force` hint. `uninstall --dry-run` (Homebrew 7) prints `Would uninstall <name> <version>` and the links that would go. Naming a pinned formula is `Error: <name> is pinned. You must unpin it to uninstall.`; the other names are still uninstalled. `uninstall` and `cleanup` then uninstall the dependencies nothing needs any more, unless `HOMEBREW_NO_AUTOREMOVE` is set. `autoremove` only takes a formula whose receipts say it was not installed on request, keeps the build dependencies of what is built from source, and removes every version it has. Dependents block: `Error: Refusing to uninstall /opt/homebrew/Cellar/oniguruma/6.9.10\nbecause it is required by jq, which is currently installed.\nYou can override this and force removal with:\n  brew uninstall --ignore-dependencies oniguruma`.
 
-Caveats come last, after the summary line and after `==> Running `brew cleanup
-<name>`...`: `Homebrew::Install.finish_installation` cleans up and then calls
+Caveats come last, after the summary line and after `==> Cleanup`: `Homebrew::Install.finish_installation` cleans up and then calls
 `Messages#display_messages(force_caveats: true)`, which prints one `==> Caveats`
 heading, the shared completion and Emacs Lisp notices, and then each package's
 own caveats under an `==> <name>` heading — even when only one package was
@@ -673,7 +686,9 @@ text and make the command exit 1 without any extra line.
 `HOMEBREW_AUTO_UPDATE_QUIET`,
 `HOMEBREW_NO_ENV_HINTS`, `HOMEBREW_VERBOSE`, `HOMEBREW_DEBUG`,
 `HOMEBREW_CASK_OPTS`, `HOMEBREW_DOWNLOAD_CONCURRENCY`,
-`HOMEBREW_CLEANUP_MAX_AGE_DAYS` (default 120), `HOMEBREW_CURL_RETRIES`,
+`HOMEBREW_CLEANUP_MAX_AGE_DAYS` (default 120),
+`HOMEBREW_CLEANUP_PERIODIC_FULL_DAYS` (default 30),
+`HOMEBREW_NO_CLEANUP_FORMULAE`, `HOMEBREW_NO_AUTOREMOVE`, `HOMEBREW_CURL_RETRIES`,
 `HOMEBREW_NO_ANALYTICS` (fastbrew never sends analytics), `HOMEBREW_BAT`
 (ignored), `HOMEBREW_INSTALL_BADGE`.
 

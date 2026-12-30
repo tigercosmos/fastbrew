@@ -164,7 +164,7 @@ Order of operations for `fastbrew install a b c`:
 12. Run declarative `post_install_steps` (section 7) unless `--skip-post-install`.
 13. Write the receipt, with `runtime_dependencies` from the final resolved graph. A link that failed in step 9 does not stop the install, so the receipt is written and the keg stays installed.
 14. Print caveats and the summary line `🍺  <keg path>: <n> files, <size>`.
-15. Release the formula locks, then, unless `HOMEBREW_NO_INSTALL_CLEANUP`, remove older kegs of the installed formulae (`cleanup` rules) and unreferenced cached bottles of those formulae. Cleanup takes the same locks per rack, so they have to be free by then.
+15. Release the formula locks, then, unless `HOMEBREW_NO_INSTALL_CLEANUP`, remove older kegs and stale downloads of the named formulae (`cleanup` rules, `docs/COMPAT.md` 5) and downloads no symlink points at. `upgrade` does this once, after the last formula. Cleanup takes the same locks per rack, so they have to be free by then.
 
 Every step that writes is idempotent and safe to retry; failure after step 5
 removes the partially installed keg unless the user passes `--keep-tmp`

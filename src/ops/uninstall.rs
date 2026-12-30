@@ -1,22 +1,24 @@
-//! `uninstall`/`remove`/`rm` and `autoremove` for formulae.
+//! `uninstall`/`remove`/`rm` for formulae.
 //!
 //! Ports `Homebrew::Uninstall.uninstall_kegs` (`uninstall.rb`), the dependents
 //! check of `InstalledDependents.find_some_installed_dependents` with
-//! `DependentsMessage#output` (`docs/COMPAT.md` 9), `Keg#uninstall`
-//! (`keg.rb`) and `Cleanup.autoremove` (`cleanup.rb`).
+//! `DependentsMessage#output` (`docs/COMPAT.md` 9) and `Keg#uninstall`
+//! (`keg/removal.rb`).
 
 use std::collections::BTreeMap;
+use std::path::Path;
 
 use crate::api::index::Index;
 use crate::config::Config;
 use crate::deps;
 use crate::error::{Error, Result};
+use crate::keg::installed::{is_pinned, pin_record};
 use crate::keg::link::{LinkOptions, rack_aliases, remove_records, unlink};
 use crate::keg::{self, Keg};
 use crate::model::FormulaEntry;
-use crate::ops::install::pluralize;
+use crate::ops::outdated::outdated_kegs_for;
 use crate::output;
-use crate::resolve::to_sentence;
+use crate::resolve::{self, to_sentence};
 
 #[derive(Debug, Clone, Default)]
 pub struct UninstallOptions {
@@ -25,28 +27,35 @@ pub struct UninstallOptions {
     pub dry_run: bool,
 }
 
-/// Uninstall already-resolved formulae.
+/// The kegs named formulae mean: `NamedArgs#to_kegs` with `--force`, else
+/// `NamedArgs#to_default_kegs`. Formulae with no keg come back as errors.
 ///
 /// The entries decide which rack each reference means, so `user/repo/jq` never
 /// removes a core `jq`; a formula that is no longer in the API resolves from
 /// its own keg (`FromKegLoader`).
-pub fn uninstall_formulae(
+#[allow(clippy::type_complexity)]
+pub fn select_kegs(
     cfg: &Config,
     index: &Index,
     targets: &[FormulaEntry],
-    opts: &UninstallOptions,
-) -> Result<()> {
-    let names: Vec<String> = targets.iter().map(FormulaEntry::full_name).collect();
+    force: bool,
+) -> Result<(Vec<(String, Vec<Keg>)>, Vec<Error>)> {
     let mut racks: Vec<(String, Vec<Keg>)> = Vec::new();
-    let mut missing: Vec<String> = Vec::new();
+    let mut missing = Vec::new();
     for target in targets {
         let name = canonical_installed_name(cfg, index, target);
         let kegs = keg::installed_kegs(cfg, &name);
         if kegs.is_empty() {
-            missing.push(target.full_name());
+            missing.push(Error::user(format!(
+                "No such keg: {}",
+                cfg.rack(&target.name).display()
+            )));
             continue;
         }
-        let selected = if opts.force {
+        if racks.iter().any(|(rack, _)| *rack == name) {
+            continue;
+        }
+        let selected = if force {
             kegs
         } else {
             // `default_kegs`: the linked keg, else the only installed one.
@@ -70,102 +79,219 @@ pub fn uninstall_formulae(
         };
         racks.push((name, selected));
     }
+    Ok((racks, missing))
+}
 
+/// `Uninstall.uninstall_kegs`: uninstall the kegs of each rack and return the
+/// ones that went (or, with `dry_run`, would go).
+///
+/// A pinned formula is reported and skipped. `named` is what the user typed,
+/// for the hint of the dependents message, and `casks` are the tokens that are
+/// uninstalled in the same run.
+pub fn uninstall_kegs(
+    cfg: &Config,
+    index: &Index,
+    racks: &[(String, Vec<Keg>)],
+    casks: &[String],
+    named: &[String],
+    opts: &UninstallOptions,
+) -> Result<Vec<Keg>> {
     if !opts.ignore_dependencies && !cfg.no_installed_dependents_check {
         let kegs: Vec<Keg> = racks.iter().flat_map(|(_, k)| k.clone()).collect();
-        if let Some((required, dependents)) = find_installed_dependents(cfg, index, &kegs) {
-            return Err(Error::user(dependents_message(
-                &required,
-                &dependents,
-                &names,
-            )));
-        }
+        check_for_dependents(cfg, index, &kegs, casks, named)?;
     }
 
-    for (name, kegs) in &racks {
+    let mut gone = Vec::new();
+    let result = uninstall_racks(cfg, index, racks, opts, &mut gone);
+    if !opts.dry_run {
+        remove_broken_rack_links(cfg);
+    }
+    result.map(|()| gone)
+}
+
+fn uninstall_racks(
+    cfg: &Config,
+    index: &Index,
+    racks: &[(String, Vec<Keg>)],
+    opts: &UninstallOptions,
+    gone: &mut Vec<Keg>,
+) -> Result<()> {
+    for (name, kegs) in racks {
         let rack = cfg.rack(name);
+        let entry = resolve::resolve_rack(cfg, index, name, false)
+            .ok()
+            .map(|(entry, _)| entry);
         if opts.force {
-            let (files, bytes) = keg::disk_usage(&rack);
             if opts.dry_run {
-                println!(
-                    "Would uninstall {}... ({})",
-                    rack.display(),
-                    crate::cli::fmt::abv(files, bytes)
-                );
+                for k in kegs {
+                    remove_keg(cfg, index, k, true)?;
+                    gone.push(k.clone());
+                }
                 continue;
             }
             // `--force` deletes every keg in the rack, so it needs the rack's
             // lock just as much as the single-keg path does.
             let _lock = keg::lock::lock_formula(cfg, name)?;
+            let (files, bytes) = keg::disk_usage(&rack);
             println!(
                 "Uninstalling {}... ({})",
                 rack.file_name().unwrap_or_default().to_string_lossy(),
                 crate::cli::fmt::abv(files, bytes)
             );
             for k in kegs {
-                remove_keg(cfg, index, k)?;
+                remove_keg(cfg, index, k, false)?;
+                gone.push(k.clone());
             }
-            remove_pin(cfg, name);
+            remove_pin(cfg, entry.as_ref(), name);
             let _ = std::fs::remove_dir(&rack);
             continue;
         }
 
-        for k in kegs {
-            if keg::is_pinned(cfg, name) {
-                output::onoe(&format!(
-                    "{name} is pinned. You must unpin it to uninstall."
-                ));
-                break;
-            }
-            let (files, bytes) = keg::disk_usage(&k.path);
+        let pinned = match &entry {
+            Some(entry) => is_pinned(cfg, entry).then(|| entry.full_name()),
+            None => keg::is_pinned(cfg, name).then(|| name.clone()),
+        };
+        if let Some(pinned) = pinned {
+            output::onoe(&format!(
+                "{pinned} is pinned. You must unpin it to uninstall."
+            ));
+            continue;
+        }
+        for (i, k) in kegs.iter().enumerate() {
             if opts.dry_run {
-                println!(
-                    "Would uninstall {}... ({})",
-                    k.path.display(),
-                    crate::cli::fmt::abv(files, bytes)
-                );
+                remove_keg(cfg, index, k, true)?;
+                gone.push(k.clone());
                 continue;
             }
             let _lock = keg::lock::lock_formula(cfg, name)?;
+            let (files, bytes) = keg::disk_usage(&k.path);
             println!(
                 "Uninstalling {}... ({})",
                 k.path.display(),
                 crate::cli::fmt::abv(files, bytes)
             );
-            remove_keg(cfg, index, k)?;
-            remove_pin(cfg, name);
-            let remaining: Vec<String> = keg::installed_kegs(cfg, name)
-                .iter()
-                .map(|r| r.version.to_string())
-                .collect();
-            if remaining.is_empty() {
-                let _ = std::fs::remove_dir(&rack);
-            } else {
-                let verb = if remaining.len() == 1 { "is" } else { "are" };
-                println!(
-                    "{name} {} {verb} still installed.\nTo remove all versions, run:\n  brew uninstall --force {name}",
-                    to_sentence(&remaining, "and")
-                );
+            remove_keg(cfg, index, k, false)?;
+            gone.push(k.clone());
+            // Only after the last keg, so versions about to be uninstalled
+            // are not listed.
+            if i + 1 == kegs.len() {
+                report_remaining_files(cfg, index, entry.as_ref(), name);
             }
-            warn_about_leftover_config(cfg, index, name);
         }
-    }
-
-    if !missing.is_empty() && !opts.force {
-        return Err(Error::user(format!(
-            "No such keg: {}",
-            missing
-                .iter()
-                .map(|n| cfg.rack(n).display().to_string())
-                .collect::<Vec<_>>()
-                .join(", ")
-        )));
     }
     Ok(())
 }
 
-/// `Keg#uninstall`: remove the keg directory and every record pointing at it.
-fn remove_keg(cfg: &Config, index: &Index, keg: &Keg) -> Result<()> {
+/// `Uninstall.report_remaining_files`: other versions and configuration files.
+fn report_remaining_files(cfg: &Config, index: &Index, entry: Option<&FormulaEntry>, name: &str) {
+    remove_pin(cfg, entry, name);
+    let mut remaining = keg::installed_kegs(cfg, name);
+    remaining.sort_by(Keg::cmp_scheme_and_version);
+    if remaining.is_empty() {
+        let _ = std::fs::remove_dir(cfg.rack(name));
+    } else {
+        let versions: Vec<String> = remaining.iter().map(|k| k.version.to_string()).collect();
+        println!(
+            "{name} {} {} still installed.\nTo remove all versions, run:\n  brew uninstall --force {name}",
+            to_sentence(&versions, "and"),
+            if versions.len() == 1 { "is" } else { "are" }
+        );
+    }
+
+    let Some(entry) = entry else { return };
+    let etc = cfg.prefix.join("etc");
+    let own: Vec<String> = match etc.join(&entry.name) {
+        pkgetc if pkgetc.exists() => walkdir::WalkDir::new(&pkgetc)
+            .into_iter()
+            .flatten()
+            .map(|e| e.path().display().to_string())
+            .collect(),
+        _ => vec![],
+    };
+    if !own.is_empty() {
+        warn_about_config_files(
+            &own,
+            &format!("The following {} configuration files", entry.name),
+        );
+    }
+    let maybe: Vec<String> = possible_config_files(index, &etc, &entry.name)
+        .into_iter()
+        .filter(|path| !own.contains(path))
+        .collect();
+    if !maybe.is_empty() {
+        warn_about_config_files(
+            &maybe,
+            &format!(
+                "The following may be {} configuration files and",
+                entry.name
+            ),
+        );
+    }
+}
+
+/// `$PREFIX/etc/<name without @version>*`, except what is named after another
+/// formula.
+fn possible_config_files(index: &Index, etc: &Path, name: &str) -> Vec<String> {
+    let unversioned = match name.split_once('@') {
+        Some((base, version)) if !version.is_empty() => base,
+        _ => name,
+    };
+    let Ok(entries) = std::fs::read_dir(etc) else {
+        return vec![];
+    };
+    entries
+        .flatten()
+        .filter_map(|e| {
+            let file = e.file_name().to_str()?.to_string();
+            if !file.starts_with(unversioned) {
+                return None;
+            }
+            // `File.basename(path, ".*")` drops the extension of a file only.
+            let stem = match Path::new(&file).file_stem().and_then(|s| s.to_str()) {
+                Some(stem) if !e.path().is_dir() => stem.to_string(),
+                _ => file.clone(),
+            };
+            (!index.has_formula(&stem)).then(|| e.path().display().to_string())
+        })
+        .collect()
+}
+
+fn warn_about_config_files(paths: &[String], description: &str) {
+    let mut paths = paths.to_vec();
+    paths.sort();
+    paths.dedup();
+    println!();
+    output::opoo(&format!(
+        "{description} have not been removed.\nIf desired, remove them manually with `rm -rf`:\n  {}",
+        paths.join("\n  ")
+    ));
+}
+
+/// Deleting `Cellar/newname` breaks a `Cellar/oldname` link to it.
+fn remove_broken_rack_links(cfg: &Config) {
+    let Ok(entries) = std::fs::read_dir(&cfg.cellar) else {
+        return;
+    };
+    for path in entries.flatten().map(|e| e.path()) {
+        if path.is_symlink() && !path.exists() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+/// `Uninstall.uninstall_keg`: `Keg#unlink`, then `Keg#uninstall`, which removes
+/// the keg directory and every record pointing at it. A dry run lists the links
+/// it would remove.
+fn remove_keg(cfg: &Config, index: &Index, keg: &Keg, dry_run: bool) -> Result<()> {
+    if dry_run {
+        println!("Would uninstall {} {}", keg.name, keg.version);
+        let options = LinkOptions {
+            dry_run: true,
+            ..Default::default()
+        };
+        unlink(cfg, keg, options)?;
+        return Ok(());
+    }
     let aliases = rack_aliases(cfg, &keg.name);
     let oldnames = index
         .formula(&keg.name)
@@ -184,36 +310,16 @@ fn remove_keg(cfg: &Config, index: &Index, keg: &Keg) -> Result<()> {
     Ok(())
 }
 
-fn remove_pin(cfg: &Config, name: &str) {
-    let record = cfg.pinned_record(name);
+/// `Uninstall.rm_pin`.
+fn remove_pin(cfg: &Config, entry: Option<&FormulaEntry>, name: &str) {
+    let record = match entry {
+        Some(entry) => pin_record(cfg, entry),
+        None => cfg.pinned_record(name),
+    };
     if record.is_symlink() {
         let _ = std::fs::remove_file(&record);
     }
     let _ = std::fs::remove_dir(cfg.pinned_kegs());
-}
-
-/// Homebrew leaves `$PREFIX/etc/<name>` behind and says so.
-fn warn_about_leftover_config(cfg: &Config, index: &Index, name: &str) {
-    let pkgetc = cfg.prefix.join("etc").join(deps::short_name(name));
-    if !pkgetc.exists() {
-        return;
-    }
-    let mut paths: Vec<String> = walkdir::WalkDir::new(&pkgetc)
-        .into_iter()
-        .flatten()
-        .map(|e| e.path().display().to_string())
-        .collect();
-    paths.sort();
-    paths.dedup();
-    if paths.is_empty() {
-        return;
-    }
-    let _ = index;
-    println!();
-    output::opoo(&format!(
-        "The following {name} configuration files have not been removed!\nIf desired, remove them manually with `rm -rf`:\n  {}",
-        paths.join("\n  ")
-    ));
 }
 
 /// The rack a resolved formula lives in: its own name, or the alias, rename or
@@ -243,21 +349,68 @@ fn canonical_installed_name(cfg: &Config, index: &Index, formula: &FormulaEntry)
 
 // ------------------------------------------------------------- dependents
 
+/// `Uninstall.check_for_dependents!`: refuse to remove what something that
+/// stays installed needs to run, or needs to be built again.
+fn check_for_dependents(
+    cfg: &Config,
+    index: &Index,
+    kegs: &[Keg],
+    casks: &[String],
+    named: &[String],
+) -> Result<()> {
+    if let Some((required, dependents)) = find_installed_dependents(cfg, index, kegs, casks) {
+        let commands = commands_to_drop_dependencies(cfg, index, &required, &dependents);
+        return Err(Error::user(dependents_message(
+            &required,
+            &dependents,
+            named,
+            false,
+            &commands,
+        )));
+    }
+    if let Some((required, dependents)) =
+        super::autoremove::find_installed_build_dependents(cfg, index, kegs)?
+    {
+        return Err(Error::user(dependents_message(
+            &required,
+            &dependents,
+            named,
+            true,
+            &[],
+        )));
+    }
+    Ok(())
+}
+
 /// `InstalledDependents.find_some_installed_dependents`: the kegs from `kegs`
 /// that something still installed needs, and the names of those dependents.
+///
+/// A formula only misses a dependency once its opt link is gone, so for them an
+/// older version that is not opt-linked is never required. `casks` are the
+/// tokens that are uninstalled in the same run.
 pub fn find_installed_dependents(
     cfg: &Config,
     index: &Index,
     kegs: &[Keg],
+    casks: &[String],
 ) -> Option<(Vec<Keg>, Vec<String>)> {
-    let going: Vec<&Keg> = kegs.iter().collect();
-    let going_names: Vec<&str> = going.iter().map(|k| k.name.as_str()).collect();
-
     let mut required: BTreeMap<String, Keg> = BTreeMap::new();
     let mut dependents: Vec<String> = Vec::new();
+    let mut require = |dependent: &str, needs: &[String], opt_only: bool| {
+        let mut needed_any = false;
+        for keg in kegs {
+            if needs.contains(&keg.name) && (!opt_only || keg.is_optlinked(cfg)) {
+                required.insert(keg.name.clone(), keg.clone());
+                needed_any = true;
+            }
+        }
+        if needed_any {
+            dependents.push(dependent.to_string());
+        }
+    };
 
     for name in keg::installed_formula_names(cfg) {
-        if going_names.contains(&name.as_str()) {
+        if kegs.iter().any(|k| k.name == name) {
             continue;
         }
         let Some(latest) = keg::latest_keg(cfg, &name) else {
@@ -277,30 +430,14 @@ pub fn find_installed_dependents(
         } else {
             recorded
         };
-        let mut needed_any = false;
-        for keg in &going {
-            if needs.contains(&keg.name) {
-                required.insert(keg.name.clone(), (*keg).clone());
-                needed_any = true;
-            }
-        }
-        if needed_any {
-            dependents.push(name);
-        }
+        require(&name, &needs, true);
     }
 
     // Installed casks count as dependents too, including those from a tap the
     // index does not carry.
     for (token, needs) in deps::installed_cask_dependencies(cfg, index) {
-        let mut needed_any = false;
-        for keg in &going {
-            if needs.contains(&keg.name) {
-                required.insert(keg.name.clone(), (*keg).clone());
-                needed_any = true;
-            }
-        }
-        if needed_any {
-            dependents.push(token);
+        if !casks.contains(&token) {
+            require(&token, &needs, false);
         }
     }
 
@@ -312,82 +449,87 @@ pub fn find_installed_dependents(
     Some((required.into_values().collect(), dependents))
 }
 
-/// `DependentsMessage#output` (`docs/COMPAT.md` 9).
-pub fn dependents_message(required: &[Keg], dependents: &[String], named: &[String]) -> String {
+/// `InstalledDependents.commands_to_drop_dependencies`: the commands after
+/// which none of `dependents` needs `required` any more.
+///
+/// That is only possible when every dependent is a formula whose newer version
+/// no longer declares the dependency; otherwise there is nothing to suggest.
+fn commands_to_drop_dependencies(
+    cfg: &Config,
+    index: &Index,
+    required: &[Keg],
+    dependents: &[String],
+) -> Vec<String> {
+    let wanted = |names: Vec<String>| -> Vec<String> {
+        names
+            .into_iter()
+            .filter(|n| required.iter().any(|k| k.name == *n))
+            .collect()
+    };
+    let mut names = Vec::new();
+    let mut pinned = Vec::new();
+    for dependent in dependents {
+        let Ok((entry, _)) = resolve::resolve_rack(cfg, index, dependent, true) else {
+            return vec![];
+        };
+        let Ok(declared) =
+            deps::recursive_dependencies(cfg, index, &entry, deps::DepOptions::default())
+        else {
+            return vec![];
+        };
+        if !wanted(declared.into_iter().map(|f| f.name).collect()).is_empty()
+            || entry.disable_args.is_some()
+            || outdated_kegs_for(cfg, &entry).is_empty()
+        {
+            return vec![];
+        }
+        if is_pinned(cfg, &entry) {
+            pinned.push(entry.full_name());
+        }
+        names.push(entry.full_name());
+    }
+    let mut commands = Vec::new();
+    for (command, mut names) in [("unpin", pinned), ("upgrade", names)] {
+        names.sort();
+        names.dedup();
+        if !names.is_empty() {
+            commands.push(format!("brew {command} {}", names.join(" ")));
+        }
+    }
+    commands
+}
+
+/// `DependentsMessage#output` (`docs/COMPAT.md` 9). `build` says that the
+/// dependents need the kegs to be built, not to run.
+pub fn dependents_message(
+    required: &[Keg],
+    dependents: &[String],
+    named: &[String],
+    build: bool,
+    commands: &[String],
+) -> String {
     let paths: Vec<String> = required
         .iter()
         .map(|k| k.path.display().to_string())
         .collect();
-    let one_req = required.len() == 1;
-    let one_dep = dependents.len() == 1;
-    format!(
-        "Refusing to uninstall {}\nbecause {} {} required by {}, which {} currently installed.\nYou can override this and force removal with:\n  brew uninstall --ignore-dependencies {}",
-        to_sentence(&paths, "and"),
-        if one_req { "it" } else { "they" },
-        if one_req { "is" } else { "are" },
-        to_sentence(dependents, "and"),
-        if one_dep { "is" } else { "are" },
-        named.join(" ")
-    )
-}
-
-// ------------------------------------------------------------- autoremove
-
-/// `Utils.pluralize("formula", n)` without the count, which the autoremove
-/// heading prints itself.
-fn formulae(count: usize) -> String {
-    pluralize("formula", count)
-        .split_once(' ')
-        .map(|(_, stem)| stem.to_string())
-        .unwrap_or_default()
-}
-
-/// `Cleanup.autoremove`.
-pub fn autoremove(cfg: &Config, index: &Index, dry_run: bool) -> Result<()> {
-    let mut removable: Vec<String> = deps::removable(cfg, index)?.into_iter().collect();
-    // Homebrew drops candidates that something still installed needs.
-    let candidates: Vec<Keg> = removable
-        .iter()
-        .filter_map(|n| keg::latest_keg(cfg, n))
-        .collect();
-    if let Some((required, _)) = find_installed_dependents(cfg, index, &candidates) {
-        let keep: Vec<String> = required.iter().map(|k| k.name.clone()).collect();
-        removable.retain(|n| !keep.contains(n));
-    }
-    if removable.is_empty() {
-        return Ok(());
-    }
-    removable.sort();
-
-    let verb = if dry_run {
-        "Would autoremove"
+    let one = required.len() == 1;
+    let hint = if commands.is_empty() {
+        String::new()
     } else {
-        "Autoremoving"
+        format!(
+            "To stop the dependents below from requiring {}, run:\n  {}\n",
+            if one { "it" } else { "them" },
+            commands.join("\n  ")
+        )
     };
-    output::ohai(&format!(
-        "{verb} {} unneeded {}:",
-        removable.len(),
-        formulae(removable.len())
-    ));
-    println!("{}", removable.join("\n"));
-    if dry_run {
-        return Ok(());
-    }
-    // Resolve against the tap each keg's receipt records, so a rack installed
-    // from a third-party tap is removed as that formula.
-    let targets: Vec<crate::model::FormulaEntry> = removable
-        .iter()
-        .filter_map(|name| crate::resolve::resolve_installed(cfg, index, name).ok())
-        .collect();
-    uninstall_formulae(
-        cfg,
-        index,
-        &targets,
-        &UninstallOptions {
-            force: false,
-            ignore_dependencies: true,
-            dry_run: false,
-        },
+    format!(
+        "Refusing to uninstall {}\nbecause {} required {} {}, which {} currently installed.\n{hint}You can override this and force removal with:\n  brew uninstall --ignore-dependencies {}",
+        to_sentence(&paths, "and"),
+        if one { "it is" } else { "they are" },
+        if build { "to build" } else { "by" },
+        to_sentence(dependents, "and"),
+        if dependents.len() == 1 { "is" } else { "are" },
+        named.join(" ")
     )
 }
 
@@ -409,6 +551,8 @@ mod tests {
             &[keg("/opt/homebrew/Cellar/oniguruma/6.9.10")],
             &["jq".to_string()],
             &["oniguruma".to_string()],
+            false,
+            &[],
         );
         assert_eq!(
             message,
@@ -425,6 +569,8 @@ mod tests {
             &[keg("/p/Cellar/a/1"), keg("/p/Cellar/b/2")],
             &["x".to_string(), "y".to_string(), "z".to_string()],
             &["a".to_string(), "b".to_string()],
+            false,
+            &[],
         );
         assert!(
             message.starts_with("Refusing to uninstall /p/Cellar/a/1 and /p/Cellar/b/2\nbecause they are required by x, y and z, which are currently installed."),

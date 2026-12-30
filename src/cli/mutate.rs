@@ -9,6 +9,7 @@ use clap::Args;
 
 use crate::cask::install::CaskInstallOptions;
 use crate::error::{Error, Result};
+use crate::keg::installed;
 use crate::ops::cleanup::CleanupOptions;
 use crate::ops::install::InstallOptions;
 use crate::ops::uninstall::UninstallOptions;
@@ -160,8 +161,38 @@ pub fn install(ctx: &Ctx, args: &InstallArgs, reinstall: bool) -> Result<()> {
     }
     if !casks.is_empty() {
         let opts = cask_options(ctx, args, reinstall);
+        let before = installed_cask_versions(ctx);
         crate::cask::install::install_casks(&ctx.cfg, index, &casks, &opts)?;
+        clean_changed_casks(ctx, &before, &casks)?;
     }
+    crate::ops::cleanup::periodic_cleanup(&ctx.cfg, index, args.dry_run);
+    Ok(())
+}
+
+/// Every installed cask with its version.
+fn installed_cask_versions(ctx: &Ctx) -> Vec<(String, String)> {
+    crate::cask::installed_casks(&ctx.cfg)
+        .into_iter()
+        .map(|c| (c.token, c.version))
+        .collect()
+}
+
+/// The cask half of `Cleanup.install_clean!`: the casks whose installed version
+/// is another one than `before`, and the `named` ones.
+fn clean_changed_casks(
+    ctx: &Ctx,
+    before: &[(String, String)],
+    named: &[crate::model::CaskEntry],
+) -> Result<()> {
+    if ctx.cfg.no_install_cleanup {
+        return Ok(());
+    }
+    let changed: Vec<String> = installed_cask_versions(ctx)
+        .into_iter()
+        .filter(|c| !before.contains(c) || named.iter().any(|n| n.token == c.0))
+        .map(|(token, _)| token)
+        .collect();
+    crate::ops::cleanup::cleanup_after_install(&ctx.cfg, ctx.index()?, &[], &changed);
     Ok(())
 }
 
@@ -309,20 +340,46 @@ pub struct UninstallArgs {
 
 pub fn uninstall(ctx: &Ctx, args: &UninstallArgs) -> Result<()> {
     let index = ctx.index()?;
-    let (formulae, casks) = partition(
-        ctx,
-        &args.names,
-        kind_of(args.formula, args.cask),
-        Some("uninstall"),
-    )?;
-    if !formulae.is_empty() {
-        let opts = UninstallOptions {
-            force: args.force,
-            ignore_dependencies: args.ignore_dependencies,
-            dry_run: args.dry_run,
-        };
-        crate::ops::uninstall::uninstall_formulae(&ctx.cfg, index, &formulae, &opts)?;
+    // A name that is unknown or not installed does not stop the others; it is
+    // reported once they are done.
+    let mut formulae = Vec::new();
+    let mut casks = Vec::new();
+    let mut errors = Vec::new();
+    for name in &args.names {
+        match partition(
+            ctx,
+            std::slice::from_ref(name),
+            kind_of(args.formula, args.cask),
+            Some("uninstall"),
+        ) {
+            Ok((f, c)) => {
+                formulae.extend(f);
+                casks.extend(c);
+            }
+            Err(e @ Error::NeedsDelegation { .. }) => return Err(e),
+            Err(e) => errors.push(e),
+        }
     }
+    let (racks, missing) =
+        crate::ops::uninstall::select_kegs(&ctx.cfg, index, &formulae, args.force)?;
+    errors.extend(missing);
+
+    let opts = UninstallOptions {
+        force: args.force,
+        ignore_dependencies: args.ignore_dependencies,
+        dry_run: args.dry_run,
+    };
+    let cask_tokens: Vec<String> = casks.iter().map(|c| c.token.clone()).collect();
+    let removed = crate::ops::uninstall::uninstall_kegs(
+        &ctx.cfg,
+        index,
+        &racks,
+        &cask_tokens,
+        &args.names,
+        &opts,
+    )?;
+    // A pinned formula is skipped without stopping the others.
+    let skipped = racks.iter().map(|(_, kegs)| kegs.len()).sum::<usize>() > removed.len();
     if !casks.is_empty() {
         let opts = crate::cask::uninstall::CaskUninstallOptions {
             zap: args.zap,
@@ -330,6 +387,29 @@ pub fn uninstall(ctx: &Ctx, args: &UninstallArgs) -> Result<()> {
             dry_run: args.dry_run,
         };
         crate::cask::uninstall::uninstall_casks(&ctx.cfg, &casks, opts)?;
+    }
+
+    if !args.dry_run {
+        crate::ops::autoremove::warn_about_autoremove_variable();
+    }
+    let removes_something = !(removed.is_empty() && casks.is_empty());
+    if !ctx.cfg.no_autoremove() && (!args.dry_run || removes_something) {
+        // A dry run has to be told what would be gone by now.
+        let (kegs, casks) = if args.dry_run {
+            (removed, cask_tokens)
+        } else {
+            (vec![], vec![])
+        };
+        crate::ops::autoremove::autoremove(&ctx.cfg, index, args.dry_run, &kegs, &casks)?;
+    }
+
+    if skipped {
+        output::set_failed();
+    }
+    if !args.force {
+        for error in errors {
+            output::ofail(&error.to_string());
+        }
     }
     Ok(())
 }
@@ -342,7 +422,7 @@ pub struct AutoremoveArgs {
 
 pub fn autoremove(ctx: &Ctx, args: &AutoremoveArgs) -> Result<()> {
     let index = ctx.index()?;
-    crate::ops::uninstall::autoremove(&ctx.cfg, index, args.dry_run)
+    crate::ops::autoremove::autoremove(&ctx.cfg, index, args.dry_run, &[], &[])
 }
 
 #[derive(Args, Debug)]
@@ -352,7 +432,7 @@ pub struct CleanupArgs {
     #[arg(short = 'n', long)]
     pub dry_run: bool,
     /// Scrub the cache, removing all downloads.
-    #[arg(short = 's')]
+    #[arg(short = 's', long)]
     pub scrub: bool,
     /// Remove all cache files older than this many days.
     #[arg(long, value_name = "days")]
@@ -364,19 +444,20 @@ pub struct CleanupArgs {
 
 pub fn cleanup(ctx: &Ctx, args: &CleanupArgs) -> Result<()> {
     let index = ctx.index()?;
-    let prune_days = match args.prune.as_deref() {
-        None => None,
-        Some("all") => Some(0),
-        Some(days) => Some(
-            days.parse::<u64>()
-                .map_err(|_| Error::user(format!("Invalid `--prune` value: {days}")))?,
-        ),
-    };
+    let prune_days =
+        match args.prune.as_deref() {
+            None => None,
+            Some("all") => Some(0),
+            Some(days) => Some(days.parse::<u64>().map_err(|_| {
+                Error::user("Invalid usage: `--prune` expects an integer or `all`.")
+            })?),
+        };
     let opts = CleanupOptions {
         dry_run: args.dry_run,
         scrub: args.scrub,
         prune_days,
         prune_prefix: args.prune_prefix,
+        quiet: ctx.quiet,
     };
     crate::ops::cleanup::cleanup(&ctx.cfg, index, &args.names, &opts)
 }

@@ -5,6 +5,7 @@
 //! returning `Result<()>`. They compose `deps`, `bottle`, `keg`, `services`
 //! and `cask`.
 
+pub mod autoremove;
 pub mod caveats;
 pub mod cleanup;
 pub mod install;

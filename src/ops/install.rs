@@ -55,6 +55,7 @@ pub struct Mode {
 /// install path uses: `formula` takes `-e`, `dependency` becomes `dependencies`.
 pub fn pluralize(stem: &str, count: usize) -> String {
     let (stem, singular, plural) = match stem {
+        "Pinned formula" => ("Pinned formula", "", "e"),
         "formula" => ("formula", "", "e"),
         "dependency" => ("dependenc", "y", "ies"),
         other => (other, "", "s"),
@@ -124,7 +125,7 @@ pub fn install_formulae_with(
     if plan.items.is_empty() {
         // Everything was already installed; the warnings are already printed.
         drop(locks);
-        return finish_run(cfg, index, &plan, opts);
+        return Ok(());
     }
     let _locks = locks;
 
@@ -224,7 +225,16 @@ pub fn install_formulae_with(
     // recorded caveats last. Cleanup takes the same formula locks to remove an
     // old keg, so this run has to let go of them first.
     drop(_locks);
-    finish_run(cfg, index, &plan, opts)?;
+    // `upgrade` goes through here once per formula and cleans up at the end.
+    if !mode.upgrade {
+        let requested: Vec<FormulaEntry> = plan
+            .items
+            .iter()
+            .filter(|i| i.requested)
+            .map(|i| i.formula.clone())
+            .collect();
+        cleanup::cleanup_after_install(cfg, index, &requested, &[]);
+    }
     print_messages(&messages);
 
     // Homebrew `ofail`s these: it prints the block and exits 1. Returning them
@@ -1024,15 +1034,6 @@ fn print_messages(messages: &[(String, caveats::Caveats)]) {
         let Some(text) = &c.text else { continue };
         output::ohai_with(name, text.trim_end_matches('\n'));
     }
-}
-
-/// Step 15: `brew cleanup <formula>` unless `HOMEBREW_NO_INSTALL_CLEANUP`.
-fn finish_run(cfg: &Config, index: &Index, plan: &Plan, opts: &InstallOptions) -> Result<()> {
-    if opts.dry_run || cfg.no_install_cleanup || plan.items.is_empty() {
-        return Ok(());
-    }
-    let names: Vec<String> = plan.items.iter().map(|i| i.name().to_string()).collect();
-    cleanup::cleanup_after_install(cfg, index, &names)
 }
 
 #[cfg(test)]
