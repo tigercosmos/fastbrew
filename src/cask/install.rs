@@ -95,11 +95,21 @@ pub fn install_casks(
         // `cmd/install.rb`: `rescue => e; ofail "#{cask.full_name}: #{e}"`.
         // The run keeps going and ends up exiting 1, with no line of its own.
         if let Err(error) = install_cask_entry(cfg, Some(index), &dirs, cask, opts) {
-            output::ofail(&format!("{}: {error}", cask.full_token()));
+            output::ofail(&with_token(cask, &error.to_string()));
         }
     }
     display_caveats();
     Ok(())
+}
+
+/// `error` after the cask's name, unless it is a requirement error, which
+/// names the cask itself.
+fn with_token(cask: &CaskEntry, error: &str) -> String {
+    if error.starts_with(&format!("{}: ", cask.token)) {
+        error.to_string()
+    } else {
+        format!("{}: {error}", cask.full_token())
+    }
 }
 
 /// `Homebrew.messages`: the caveats of the casks this run has installed.
@@ -1749,6 +1759,20 @@ mod tests {
         ] {
             assert_eq!(sudo(harmless.clone()), None, "{harmless}");
         }
+    }
+
+    #[test]
+    fn errors_name_the_cask_once() {
+        let mut demo = cask(serde_json::json!({}));
+        demo.tap_string = Some("fixture/casks".into());
+        assert_eq!(
+            with_token(&demo, "demo: This cask requires Linux."),
+            "demo: This cask requires Linux."
+        );
+        assert_eq!(
+            with_token(&demo, "It seems"),
+            "fixture/casks/demo: It seems"
+        );
     }
 
     #[test]
