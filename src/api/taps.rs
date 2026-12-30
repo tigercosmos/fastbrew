@@ -27,7 +27,7 @@ use crate::platform::BottleTag;
 use crate::tap::{self, Tap};
 
 /// Bump when the cached shape changes; older files are discarded.
-const CACHE_VERSION: u32 = 1;
+const CACHE_VERSION: u32 = 2;
 
 /// Size and mtime of a source file, the cache key for its parsed metadata.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

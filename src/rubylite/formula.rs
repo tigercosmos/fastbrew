@@ -378,6 +378,7 @@ impl Parser<'_> {
                     self.entry.bottle_rebuild =
                         args.first().and_then(RValue::as_int).unwrap_or(0) as u32
                 }
+                "manifest_sha256" => self.entry.bottle_index_checksum = args.first_str(),
                 "cellar" => block_cellar = cellar_text(args.first()),
                 "sha256" => {
                     let mut line_cellar = block_cellar.clone();

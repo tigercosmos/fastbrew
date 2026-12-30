@@ -60,6 +60,25 @@ pub struct BottleTab {
     pub built_on: Option<serde_json::Value>,
 }
 
+/// The SHA-256 the package metadata records for a bottle's OCI manifest. It
+/// pins the relocation metadata the manifest carries, which a tag does not: a
+/// tag can be moved to another manifest.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ManifestDigest {
+    /// The bottle's own manifest (`bottle_manifest_checksum` in the API).
+    Bottle(String),
+    /// The index listing every bottle (`manifest_sha256` in a `bottle do` block).
+    Index(String),
+}
+
+impl ManifestDigest {
+    pub fn hex(&self) -> &str {
+        match self {
+            ManifestDigest::Bottle(hex) | ManifestDigest::Index(hex) => hex,
+        }
+    }
+}
+
 /// Resolved location of one bottle for the host platform.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BottleRef {
@@ -71,6 +90,8 @@ pub struct BottleRef {
     /// Registry root, e.g. `https://ghcr.io/v2/homebrew/core`.
     pub root_url: String,
     pub sha256: String,
+    /// `None` when the metadata pins no manifest: it is then fetched by tag.
+    pub manifest_digest: Option<ManifestDigest>,
 }
 
 impl BottleRef {
@@ -88,12 +109,16 @@ impl BottleRef {
         }
     }
 
+    /// By digest when the metadata pins one, by tag otherwise.
     pub fn manifest_url(&self) -> String {
+        let reference = match &self.manifest_digest {
+            Some(digest) => format!("sha256:{}", digest.hex().to_lowercase()),
+            None => self.manifest_tag(),
+        };
         format!(
-            "{}/{}/manifests/{}",
+            "{}/{}/manifests/{reference}",
             self.root_url,
             self.image_name(),
-            self.manifest_tag()
         )
     }
 
@@ -147,6 +172,7 @@ mod tests {
             tag: BottleTag::parse("arm64_tahoe").unwrap(),
             root_url: "https://ghcr.io/v2/homebrew/core".into(),
             sha256: "ab".into(),
+            manifest_digest: None,
         }
     }
 

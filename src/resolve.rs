@@ -30,6 +30,9 @@ use crate::tap::Tap;
 use crate::version::PkgVersion;
 
 /// What a user-supplied name resolved to.
+// One value per named package, matched and unpacked at once: boxing the larger
+// variant would only add an indirection.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone)]
 pub enum Resolved {
     Formula(FormulaEntry),

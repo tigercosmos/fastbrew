@@ -262,13 +262,26 @@ fn pours_jq_and_its_oniguruma_dependency() {
             jq.reference.filename()
         ))
     );
+    // The manifest came by the digest the API records, under the name Homebrew
+    // 7 gives it.
     assert!(
-        cfg.cache
-            .join(format!(
-                "jq_bottle_manifest--{}",
-                jq.reference.manifest_tag()
-            ))
-            .is_symlink()
+        matches!(
+            jq.reference.manifest_digest,
+            Some(fastbrew::bottle::ManifestDigest::Bottle(_))
+        ),
+        "the API entry pins jq's manifest"
+    );
+    assert_eq!(
+        std::fs::read_link(cfg.cache.join(format!(
+            "jq_bottle_manifest--{}",
+            jq.reference.manifest_tag()
+        )))
+        .unwrap(),
+        PathBuf::from(format!(
+            "downloads/{}--{}",
+            fetch::url_hash(&jq.reference.manifest_url()),
+            jq.reference.manifest_filename()
+        ))
     );
 
     // `changed_files` text relocation reached the pkg-config file.

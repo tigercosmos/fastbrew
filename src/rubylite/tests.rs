@@ -193,6 +193,10 @@ fn parses_on_os_blocks_and_service() {
         mac.entry.bottle_checksum.as_deref(),
         Some("4444444444444444444444444444444444444444444444444444444444444444")
     );
+    assert_eq!(
+        mac.entry.bottle_index_checksum.as_deref(),
+        Some("6666666666666666666666666666666666666666666666666666666666666666")
+    );
 
     let intel = formula(HOARD, "hoard", "sonoma");
     assert_eq!(

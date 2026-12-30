@@ -90,6 +90,7 @@ ruby_source_checksum 8598 (sha256 string), stable_version 8598,
 stable_url_args 8598: [url] or [url, {":tag": .., ":revision": .., ":using": ..}],
 stable_checksum 8336, head_url_args 4485,
 bottle_checksum 8432 (sha256 of the bottle blob for THIS bottle_tag; absent = no bottle),
+bottle_manifest_checksum (every entry with a bottle_checksum, since Homebrew 7; sha256 of the bottle's own OCI manifest, see section 2),
 bottle_cellar 3804: ":any" (2788) or "/opt/homebrew/Cellar" (1016). ABSENT MEANS ":any_skip_relocation" (4794).
 bottle_tag 1137: ":all" or an older tag like ":arm64_sequoia" when the bottle for this platform is served under another tag.
 bottle_rebuild 1669 (integer > 0), revision 1190 (integer > 0), version_scheme 126,
@@ -145,8 +146,13 @@ comes from `/System/Library/CoreServices/SystemVersion.plist`
 - Root: `https://ghcr.io/v2/homebrew/core` (`HOMEBREW_BOTTLE_DOMAIN`). Third-party taps use `https://ghcr.io/v2/<user>/<repo-without-homebrew->`.
 - Image name: formula name with `@` replaced by `/` and `+` by `x` (`python@3.14` -> `python/3.14`).
 - Manifest tag: `<version>` for rebuild 0, `<version>-<rebuild>` otherwise, where version is `pkg_version` (`<stable_version>` or `<stable_version>_<revision>`). Example: `hello/manifests/2.12.3-1`, `jq/manifests/1.8.2-1`.
-- Request: `GET /v2/homebrew/core/<image>/manifests/<tag>` with headers `Authorization: Bearer QQ==` and `Accept: application/vnd.oci.image.index.v1+json`. Response is an OCI image index. Select the entry whose `annotations["org.opencontainers.image.ref.name"]` equals `<version>.<bottle_tag>` (rebuild 0) or `<version>.<bottle_tag>.<rebuild>`; for `:all` bottles the tag part is `all`. When the API says `bottle_tag` is another tag, select that tag.
-- Per-platform annotations: `sh.brew.bottle.digest` (sha256 of the blob; must equal the API `bottle_checksum`), `sh.brew.bottle.size`, `sh.brew.bottle.installed_size`, `sh.brew.license`, `sh.brew.path_exec_files`, `sh.brew.sbom.supplement`, `sh.brew.tab` (JSON string; keys `homebrew_version`, `changed_files`, `linkage_files` (optional), `binary_relocation_files` (optional), `padded_prefix` (optional bool), `built_prefix` (optional), `source_modified_time`, `compiler`, `runtime_dependencies`, `arch`, `built_on`).
+- Manifest digest (Homebrew 7, `Bottle#github_packages_manifest_resource`). The metadata pins the manifest, because a tag can be moved to another one and the manifest carries the relocation metadata:
+  - The API's `bottle_manifest_checksum` names the bottle's own manifest: `GET .../manifests/sha256:<digest>` with `Accept: application/vnd.oci.image.manifest.v1+json`. The response has `layers` and top-level `annotations`, the same ones the index entry has plus `sh.brew.attestation`.
+  - `manifest_sha256 "<digest>"` in a tap formula's `bottle do` block names the index: same URL form with the index `Accept` header.
+  - With neither, the index is fetched by tag, as Homebrew 6 always did.
+  - The digest is checked every time the manifest is read, cached copies included. A mismatch is `SHA-256 mismatch`; an invalid manifest is fetched once more before the error is reported and is not left in the cache.
+- Request by tag: `GET /v2/homebrew/core/<image>/manifests/<tag>` with headers `Authorization: Bearer QQ==` and `Accept: application/vnd.oci.image.index.v1+json`. Response is an OCI image index. Select the entry whose `annotations["org.opencontainers.image.ref.name"]` equals `<version>.<bottle_tag>` (rebuild 0) or `<version>.<bottle_tag>.<rebuild>`; for `:all` bottles the tag part is `all`. When the API says `bottle_tag` is another tag, select that tag.
+- Per-platform annotations: `sh.brew.bottle.digest` (sha256 of the blob; must be there and equal the API `bottle_checksum`), `sh.brew.bottle.size`, `sh.brew.bottle.installed_size`, `sh.brew.license`, `sh.brew.path_exec_files`, `sh.brew.sbom.supplement`, `sh.brew.tab` (JSON string; keys `homebrew_version`, `changed_files`, `linkage_files` (optional), `binary_relocation_files` (optional), `padded_prefix` (optional bool), `built_prefix` (optional), `source_modified_time`, `compiler`, `runtime_dependencies`, `arch`, `built_on`).
 - Blob: `GET /v2/homebrew/core/<image>/blobs/sha256:<digest>` with the same Authorization header; follows a redirect to a CDN. Body is a gzip tarball whose entries start with `<name>/<version>/`.
 - `HOMEBREW_GITHUB_PACKAGES_TOKEN`/`_USER` may replace the anonymous token; `HOMEBREW_ARTIFACT_DOMAIN` rewrites the ghcr host.
 - The `Authorization` header goes only to GitHub Packages itself and to a
@@ -162,7 +168,7 @@ comes from `/System/Library/CoreServices/SystemVersion.plist`
 Cache naming (shared with Homebrew):
 
 - Blob: `$CACHE/downloads/<sha256 hex of the blob URL>--<name>--<pkg_version>.<bottle_tag>.bottle[.<rebuild>].tar.gz` and a symlink `$CACHE/<name>--<pkg_version>.<bottle_tag>.bottle[.<rebuild>].tar.gz` pointing to it (Homebrew's symlink is `<name>--<pkg_version>` without extension as seen on disk: `jq--1.8.2 -> downloads/<hash>--jq--1.8.2.arm64_tahoe.bottle.1.tar.gz`). Use the on-disk form: symlink name `<name>--<pkg_version>`.
-- Manifest: `$CACHE/downloads/<sha256 hex of the manifest URL>--<name>-<version[-rebuild]>.bottle_manifest.json` with symlink `$CACHE/<name>_bottle_manifest--<version[-rebuild]>`.
+- Manifest: `$CACHE/downloads/<sha256 hex of the manifest URL, by digest when there is one>--<name>-<version[-rebuild]>.bottle_manifest.json` with symlink `$CACHE/<name>_bottle_manifest--<version[-rebuild]>`.
 - Partial downloads use a `.incomplete` suffix.
 
 ## 3. Keg layout and receipt

@@ -31,6 +31,8 @@ pub struct FormulaEntry {
     pub revision: u32,
     pub version_scheme: u32,
     pub bottle_checksum: Option<String>,
+    /// SHA-256 of this bottle's own OCI manifest (Homebrew 7).
+    pub bottle_manifest_checksum: Option<String>,
     /// `":any"`, `"/opt/homebrew/Cellar"`, or `None` meaning `:any_skip_relocation`.
     pub bottle_cellar: Option<String>,
     /// `":all"` or another tag when the bottle is served under a different tag.
@@ -71,6 +73,10 @@ pub struct FormulaEntry {
     /// tap formulae; `None` means `HOMEBREW_BOTTLE_DOMAIN`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bottle_root_url: Option<String>,
+    /// SHA-256 of the OCI index listing every bottle (`bottle do
+    /// manifest_sha256`), set for third-party tap formulae only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bottle_index_checksum: Option<String>,
     /// Path of the formula file inside its tap (`Formula/f/foo.rb`), set for
     /// third-party tap formulae. Core formulae compute it from the name with
     /// [`FormulaEntry::core_ruby_path`]; the payload does not carry it.

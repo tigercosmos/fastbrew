@@ -1,11 +1,12 @@
 //! Manifest and blob downloads with Homebrew's cache layout (`docs/COMPAT.md` 2).
 //!
-//! - `fetch_manifest`: GET the OCI index with `Authorization: Bearer QQ==`
-//!   (or the configured token) and the OCI index `Accept` header; cache it at
+//! - `fetch_manifest`: GET the bottle's OCI manifest by the digest the metadata
+//!   records (or the OCI index, by digest or tag, when it records none) with
+//!   `Authorization: Bearer QQ==` (or the configured token); cache it at
 //!   `$CACHE/downloads/<sha256(url)>--<name>-<tag>.bottle_manifest.json` with
-//!   the `$CACHE/<name>_bottle_manifest--<tag>` symlink; select the platform
-//!   entry by `ref_name` and return its annotations parsed into `BottleTab`
-//!   plus size information.
+//!   the `$CACHE/<name>_bottle_manifest--<tag>` symlink; check it against the
+//!   digest on every read, select the platform entry by `ref_name` and return
+//!   its annotations parsed into `BottleTab` plus size information.
 //! - `fetch_blob`: stream the blob to `$CACHE/downloads/<sha256(url)>--<filename>`
 //!   (`.incomplete` while in flight), verifying sha256 as it streams, with a
 //!   progress bar on a TTY; create the `$CACHE/<name>--<pkg_version>` symlink.
@@ -31,10 +32,11 @@ use crate::config::Config;
 use crate::error::{Error, Result};
 use crate::output;
 
-use super::{BottleRef, BottleTab};
+use super::{BottleRef, BottleTab, ManifestDigest};
 
-/// Media type Homebrew asks ghcr.io for.
+/// Media types Homebrew asks ghcr.io for (`GitHubPackages`).
 const OCI_INDEX_ACCEPT: &str = "application/vnd.oci.image.index.v1+json";
+const OCI_MANIFEST_ACCEPT: &str = "application/vnd.oci.image.manifest.v1+json";
 /// The anonymous ghcr.io token Homebrew uses (`brew.sh`: `Bearer QQ==`).
 const ANONYMOUS_AUTH: &str = "Bearer QQ==";
 /// Host whose URLs `HOMEBREW_ARTIFACT_DOMAIN` replaces.
@@ -48,8 +50,19 @@ pub struct ManifestInfo {
     pub path: PathBuf,
 }
 
-/// Download (or reuse) the OCI index and return the entry for this bottle.
+/// Download (or reuse) the bottle's manifest and return its metadata.
+///
+/// A cached manifest is trusted no more than a fresh one: both go through
+/// [`parse_manifest`], which checks the bytes it parses.
 pub fn fetch_manifest(cfg: &Config, bottle: &BottleRef, quiet: bool) -> Result<ManifestInfo> {
+    if let Some(digest) = &bottle.manifest_digest
+        && !is_sha256(digest.hex())
+    {
+        return Err(Error::user(format!(
+            "Invalid manifest_sha256: {}",
+            digest.hex()
+        )));
+    }
     let url = bottle.manifest_url();
     let path = cfg.cache_downloads().join(format!(
         "{}--{}",
@@ -60,32 +73,56 @@ pub fn fetch_manifest(cfg: &Config, bottle: &BottleRef, quiet: bool) -> Result<M
     if !quiet {
         println!("{}", output::format_ohai(&format!("Downloading {url}")));
     }
-    let cached = path.is_file() && parse_manifest(&path, bottle).is_ok();
-    if cached {
-        if !quiet {
-            println!("Already downloaded: {}", path.display());
+    let cached = std::fs::read(&path)
+        .ok()
+        .and_then(|bytes| parse_manifest(&bytes, &path, bottle).ok());
+    let parsed = match cached {
+        Some(parsed) => {
+            if !quiet {
+                println!("Already downloaded: {}", path.display());
+            }
+            parsed
         }
-    } else {
-        let body = http_get(cfg, &url, Some(OCI_INDEX_ACCEPT), cfg.curl_retries)?;
-        write_via_incomplete(&path, &body)?;
-        // A corrupt or unexpected manifest must not stay in the cache.
-        if let Err(e) = parse_manifest(&path, bottle) {
-            let _ = std::fs::remove_file(&path);
-            return Err(e);
-        }
-    }
+        None => download_manifest(cfg, bottle, &url, &path)?,
+    };
     link_into_cache(
         cfg,
         &path,
         &format!("{}_bottle_manifest--{}", bottle.name, bottle.manifest_tag()),
     )?;
-    let (tab, bottle_size, installed_size) = parse_manifest(&path, bottle)?;
     Ok(ManifestInfo {
-        tab,
-        bottle_size,
-        installed_size,
+        tab: parsed.tab,
+        bottle_size: parsed.bottle_size,
+        installed_size: parsed.installed_size,
         path,
     })
+}
+
+/// Fetch the manifest and cache it once it checks out. Like
+/// `Bottle#fetch_tab`, an invalid one is fetched a second time before the
+/// error is reported, and never stays in the cache.
+fn download_manifest(
+    cfg: &Config,
+    bottle: &BottleRef,
+    url: &str,
+    path: &Path,
+) -> Result<ParsedManifest> {
+    let accept = match bottle.manifest_digest {
+        Some(ManifestDigest::Bottle(_)) => OCI_MANIFEST_ACCEPT,
+        Some(ManifestDigest::Index(_)) | None => OCI_INDEX_ACCEPT,
+    };
+    let fetch = || -> Result<(Result<ParsedManifest>, Vec<u8>)> {
+        let body = http_get(cfg, url, Some(accept), cfg.curl_retries)?;
+        Ok((parse_manifest(&body, path, bottle), body))
+    };
+    let (mut parsed, mut body) = fetch()?;
+    if parsed.is_err() {
+        let _ = std::fs::remove_file(path);
+        (parsed, body) = fetch()?;
+    }
+    let parsed = parsed?;
+    write_via_incomplete(path, &body)?;
+    Ok(parsed)
 }
 
 /// Returns the path of the verified cached blob.
@@ -166,27 +203,51 @@ pub fn fetch_all(
 
 // ------------------------------------------------------------- manifests
 
-/// Parse the cached index and pick this bottle's entry.
-fn parse_manifest(
-    path: &Path,
-    bottle: &BottleRef,
-) -> Result<(BottleTab, Option<u64>, Option<u64>)> {
-    let text = std::fs::read_to_string(path).map_err(|e| {
-        Error::user(format!(
-            "The downloaded GitHub Packages manifest could not be read: {}\n{e}",
-            path.display()
-        ))
-    })?;
-    let json: serde_json::Value = serde_json::from_str(&text).map_err(|_| {
+/// What a bottle needs from its manifest.
+#[derive(Debug)]
+struct ParsedManifest {
+    tab: BottleTab,
+    bottle_size: Option<u64>,
+    installed_size: Option<u64>,
+}
+
+fn is_sha256(hex: &str) -> bool {
+    hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn sha256_mismatch(expected: &str, actual: &str, path: &Path) -> Error {
+    Error::user(format!(
+        "SHA-256 mismatch\nExpected: {expected}\n  Actual: {actual}\n          File: {}\nTo retry an incomplete download, remove the file above.",
+        path.display()
+    ))
+}
+
+/// Check a manifest against the recorded digest and pick this bottle's entry.
+/// `path` only names the manifest in errors: the bytes checked have to be the
+/// bytes parsed.
+fn parse_manifest(bytes: &[u8], path: &Path, bottle: &BottleRef) -> Result<ParsedManifest> {
+    if let Some(digest) = &bottle.manifest_digest {
+        let expected = digest.hex().to_lowercase();
+        let actual = hex::encode(Sha256::digest(bytes));
+        if actual != expected {
+            return Err(sha256_mismatch(&expected, &actual, path));
+        }
+    }
+    let json: serde_json::Value = serde_json::from_slice(bytes).map_err(|_| {
         Error::user(format!(
             "The downloaded GitHub Packages manifest was corrupted or modified (it is not valid JSON): \n{}",
             path.display()
         ))
     })?;
-    let manifests = json
-        .get("manifests")
-        .and_then(|m| m.as_array())
-        .ok_or_else(|| Error::user("Missing 'manifests' section."))?;
+    // A bottle's own manifest has layers where an index lists manifests.
+    let manifests = if json.get("layers").is_some() {
+        std::slice::from_ref(&json)
+    } else {
+        json.get("manifests")
+            .and_then(|m| m.as_array())
+            .map(Vec::as_slice)
+            .ok_or_else(|| Error::user("Missing 'manifests' section."))?
+    };
     let want = bottle.ref_name();
     let entry = manifests
         .iter()
@@ -206,10 +267,8 @@ fn parse_manifest(
     let string = |key: &str| entry.get(key).and_then(|v| v.as_str());
     let number = |key: &str| string(key).and_then(|v| v.parse::<u64>().ok());
 
-    if !bottle.sha256.is_empty()
-        && let Some(digest) = string("sh.brew.bottle.digest")
-        && !digest.eq_ignore_ascii_case(&bottle.sha256)
-    {
+    let digest = string("sh.brew.bottle.digest").unwrap_or_default();
+    if !digest.eq_ignore_ascii_case(&bottle.sha256) {
         return Err(Error::user(format!(
             "Couldn't find manifest matching bottle checksum.\nExpected: {}\n  Actual: {digest}",
             bottle.sha256
@@ -220,11 +279,11 @@ fn parse_manifest(
         string("sh.brew.tab").ok_or_else(|| Error::user("Couldn't find tab from manifest."))?;
     let tab: BottleTab =
         serde_json::from_str(tab_json).map_err(|_| Error::user("Couldn't parse tab JSON."))?;
-    Ok((
+    Ok(ParsedManifest {
         tab,
-        number("sh.brew.bottle.size"),
-        number("sh.brew.bottle.installed_size"),
-    ))
+        bottle_size: number("sh.brew.bottle.size"),
+        installed_size: number("sh.brew.bottle.installed_size"),
+    })
 }
 
 // ----------------------------------------------------------------- blobs
@@ -254,10 +313,7 @@ fn download_blob(
                 return Ok(());
             }
             Ok(actual) => {
-                last_error = Some(Error::user(format!(
-                    "SHA-256 mismatch\nExpected: {expected}\n  Actual: {actual}\n          File: {}\nTo retry an incomplete download, remove the file above.",
-                    incomplete.display()
-                )));
+                last_error = Some(sha256_mismatch(&expected, &actual, &incomplete));
             }
             Err(e) => last_error = Some(e),
         }
@@ -565,6 +621,7 @@ mod tests {
             tag: BottleTag::parse("arm64_tahoe").unwrap(),
             root_url: "https://ghcr.io/v2/homebrew/core".into(),
             sha256: sha.into(),
+            manifest_digest: None,
         }
     }
 
@@ -685,8 +742,7 @@ mod tests {
 
     #[test]
     fn parses_and_selects_the_platform_manifest() {
-        let tmp = tempfile::tempdir().unwrap();
-        let path = tmp.path().join("m.json");
+        let path = Path::new("m.json");
         let index = serde_json::json!({
             "schemaVersion": 2,
             "manifests": [
@@ -704,10 +760,11 @@ mod tests {
                 }}
             ]
         });
-        std::fs::write(&path, serde_json::to_vec(&index).unwrap()).unwrap();
+        let bytes = serde_json::to_vec(&index).unwrap();
 
         let b = bottle("jq", "1.8.2", 1, "BB");
-        let (tab, size, installed) = parse_manifest(&path, &b).unwrap();
+        let parsed = parse_manifest(&bytes, path, &b).unwrap();
+        let tab = parsed.tab;
         assert_eq!(
             tab.changed_files.as_deref(),
             Some(&["lib/pkgconfig/libjq.pc".to_string()][..])
@@ -715,39 +772,199 @@ mod tests {
         assert_eq!(tab.source_modified_time, 1_781_962_615);
         assert_eq!(tab.compiler.as_deref(), Some("clang"));
         assert_eq!(tab.linkage_files, None);
-        assert_eq!(size, Some(439_895));
-        assert_eq!(installed, Some(1_235_416));
+        assert_eq!(parsed.bottle_size, Some(439_895));
+        assert_eq!(parsed.installed_size, Some(1_235_416));
 
         // A checksum that disagrees with the manifest is an error.
         let wrong = bottle("jq", "1.8.2", 1, "cc");
-        let err = parse_manifest(&path, &wrong).unwrap_err();
+        let err = parse_manifest(&bytes, path, &wrong).unwrap_err();
         assert!(err.to_string().contains("bottle checksum"), "{err}");
 
         // A tag with no entry is an error.
         let mut other = bottle("jq", "1.8.2", 1, "");
         other.tag = BottleTag::parse("arm64_ventura").unwrap();
-        let err = parse_manifest(&path, &other).unwrap_err();
+        let err = parse_manifest(&bytes, path, &other).unwrap_err();
         assert!(err.to_string().contains("1.8.2.arm64_ventura.1"), "{err}");
     }
 
     #[test]
     fn selects_the_all_tag_for_all_bottles() {
-        let tmp = tempfile::tempdir().unwrap();
-        let path = tmp.path().join("m.json");
         let index = serde_json::json!({
             "manifests": [
                 {"annotations": {
                     "org.opencontainers.image.ref.name": "1.0.all",
+                    "sh.brew.bottle.digest": "aa",
                     "sh.brew.tab": "{\"source_modified_time\":7}"
                 }}
             ]
         });
-        std::fs::write(&path, serde_json::to_vec(&index).unwrap()).unwrap();
-        let mut b = bottle("noarch", "1.0", 0, "");
+        let bytes = serde_json::to_vec(&index).unwrap();
+        let mut b = bottle("noarch", "1.0", 0, "aa");
         b.tag = BottleTag::all();
         assert_eq!(b.ref_name(), "1.0.all");
-        let (tab, _, _) = parse_manifest(&path, &b).unwrap();
-        assert_eq!(tab.source_modified_time, 7);
+        let parsed = parse_manifest(&bytes, Path::new("m.json"), &b).unwrap();
+        assert_eq!(parsed.tab.source_modified_time, 7);
+    }
+
+    /// jq's own manifest, as served for `manifests/sha256:<digest>`.
+    fn own_manifest(changed: &str) -> Vec<u8> {
+        serde_json::to_vec(&serde_json::json!({
+            "schemaVersion": 2,
+            "layers": [{"digest": "sha256:bb"}],
+            "annotations": {
+                "org.opencontainers.image.ref.name": "1.8.2.arm64_tahoe.1",
+                "sh.brew.bottle.digest": "bb",
+                "sh.brew.tab": format!("{{\"changed_files\":[\"{changed}\"]}}"),
+            }
+        }))
+        .unwrap()
+    }
+
+    fn pinned(digest: impl Fn(String) -> ManifestDigest, bytes: &[u8]) -> BottleRef {
+        let mut b = bottle("jq", "1.8.2", 1, "bb");
+        b.manifest_digest = Some(digest(hex::encode(Sha256::digest(bytes))));
+        b
+    }
+
+    #[test]
+    fn a_pinned_manifest_is_named_by_its_digest() {
+        let bytes = own_manifest("a");
+        let b = pinned(ManifestDigest::Bottle, &bytes);
+        assert_eq!(
+            b.manifest_url(),
+            format!(
+                "https://ghcr.io/v2/homebrew/core/jq/manifests/sha256:{}",
+                hex::encode(Sha256::digest(&bytes))
+            )
+        );
+        // The cache file keeps the readable version, as Homebrew's does.
+        assert_eq!(b.manifest_filename(), "jq-1.8.2-1.bottle_manifest.json");
+    }
+
+    #[test]
+    fn a_pinned_manifest_has_to_match_its_digest() {
+        let path = Path::new("m.json");
+        let bytes = own_manifest("a");
+        let b = pinned(ManifestDigest::Bottle, &bytes);
+        let parsed = parse_manifest(&bytes, path, &b).unwrap();
+        assert_eq!(parsed.tab.changed_files, Some(vec!["a".to_string()]));
+
+        // Same bottle, same names, different relocation metadata.
+        let err = parse_manifest(&own_manifest("b"), path, &b).unwrap_err();
+        assert!(err.to_string().starts_with("SHA-256 mismatch"), "{err}");
+        // Without a digest nothing notices, which is why Homebrew 7 has one.
+        let unpinned = bottle("jq", "1.8.2", 1, "bb");
+        assert!(parse_manifest(&own_manifest("b"), path, &unpinned).is_ok());
+
+        // The digest of an index covers the entry selected from it.
+        let entry: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let index = serde_json::to_vec(&serde_json::json!({"manifests": [entry]})).unwrap();
+        let b = pinned(ManifestDigest::Index, &index);
+        assert!(parse_manifest(&index, path, &b).is_ok());
+        assert!(parse_manifest(&bytes, path, &b).is_err());
+    }
+
+    #[test]
+    fn a_manifest_without_the_bottle_digest_is_refused() {
+        let bytes = br#"{"layers": [], "annotations": {
+            "org.opencontainers.image.ref.name": "1.8.2.arm64_tahoe.1", "sh.brew.tab": "{}"}}"#;
+        let err =
+            parse_manifest(bytes, Path::new("m"), &bottle("jq", "1.8.2", 1, "bb")).unwrap_err();
+        assert!(err.to_string().contains("bottle checksum"), "{err}");
+    }
+
+    /// Answer one connection per body on localhost, returning the root URL and
+    /// a handle yielding the request heads.
+    fn serve(bodies: Vec<Vec<u8>>) -> (String, std::thread::JoinHandle<Vec<String>>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let root = format!("http://{}/v2/homebrew/core", listener.local_addr().unwrap());
+        let handle = std::thread::spawn(move || {
+            let mut heads = vec![];
+            for body in bodies {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut head = vec![];
+                let mut byte = [0u8; 1];
+                while !head.ends_with(b"\r\n\r\n") {
+                    stream.read_exact(&mut byte).unwrap();
+                    head.push(byte[0]);
+                }
+                heads.push(String::from_utf8(head).unwrap().to_lowercase());
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                )
+                .unwrap();
+                stream.write_all(&body).unwrap();
+            }
+            heads
+        });
+        (root, handle)
+    }
+
+    #[test]
+    fn a_tampered_cached_manifest_is_fetched_again() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = Config::for_test(tmp.path());
+        let good = own_manifest("a");
+        let (root, server) = serve(vec![good.clone()]);
+        let mut b = pinned(ManifestDigest::Bottle, &good);
+        b.root_url = root;
+
+        let first = fetch_manifest(&cfg, &b, true).unwrap();
+        let heads = server.join().unwrap();
+        assert!(
+            heads[0].contains("accept: application/vnd.oci.image.manifest.v1+json"),
+            "{}",
+            heads[0]
+        );
+        // The server is gone, so this one can only come from the cache.
+        assert_eq!(fetch_manifest(&cfg, &b, true).unwrap().tab, first.tab);
+
+        std::fs::write(&first.path, own_manifest("evil")).unwrap();
+        assert!(
+            fetch_manifest(&cfg, &b, true).is_err(),
+            "a tampered manifest must not be used"
+        );
+    }
+
+    #[test]
+    fn a_wrong_manifest_is_retried_once_and_never_cached() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = Config::for_test(tmp.path());
+        let good = own_manifest("a");
+
+        let (root, server) = serve(vec![own_manifest("evil"), good.clone()]);
+        let mut b = pinned(ManifestDigest::Bottle, &good);
+        b.root_url = root;
+        let info = fetch_manifest(&cfg, &b, true).unwrap();
+        assert_eq!(info.tab.changed_files, Some(vec!["a".to_string()]));
+        assert_eq!(server.join().unwrap().len(), 2);
+        assert_eq!(std::fs::read(&info.path).unwrap(), good);
+
+        let (root, server) = serve(vec![own_manifest("evil"), own_manifest("evil")]);
+        b.root_url = root;
+        let err = fetch_manifest(&cfg, &b, true).unwrap_err();
+        server.join().unwrap();
+        assert!(err.to_string().starts_with("SHA-256 mismatch"), "{err}");
+        let cached = cfg.cache_downloads().join(format!(
+            "{}--jq-1.8.2-1.bottle_manifest.json",
+            url_hash(&b.manifest_url())
+        ));
+        assert!(
+            !cached.exists(),
+            "a manifest that failed the check was cached"
+        );
+    }
+
+    #[test]
+    fn a_malformed_digest_is_refused_before_any_request() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = Config::for_test(tmp.path());
+        let mut b = bottle("jq", "1.8.2", 1, "bb");
+        b.manifest_digest = Some(ManifestDigest::Index("../../blobs/x".into()));
+        let err = fetch_manifest(&cfg, &b, true).unwrap_err();
+        assert_eq!(err.to_string(), "Invalid manifest_sha256: ../../blobs/x");
     }
 
     #[test]

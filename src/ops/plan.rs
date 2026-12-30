@@ -14,7 +14,7 @@
 //!   printing one of Homebrew's "already installed" warnings.
 
 use crate::api::index::Index;
-use crate::bottle::{BottleRef, relocate};
+use crate::bottle::{BottleRef, ManifestDigest, relocate};
 use crate::config::Config;
 use crate::deps::{self, DepOptions};
 use crate::error::{Error, Result};
@@ -163,6 +163,16 @@ pub fn pour_bottle_unsatisfied_reason(cfg: &Config, formula: &FormulaEntry) -> O
     }
 }
 
+/// The digest that pins the bottle's manifest, if the metadata carries one.
+/// The API's names the bottle's own manifest and wins over a `bottle do`
+/// block's, which can only name the index (`Bottle#github_packages_manifest_resource`).
+fn manifest_digest(formula: &FormulaEntry) -> Option<ManifestDigest> {
+    let own = formula.bottle_manifest_checksum.clone();
+    let index = formula.bottle_index_checksum.clone();
+    own.map(ManifestDigest::Bottle)
+        .or(index.map(ManifestDigest::Index))
+}
+
 /// The bottle reference for a formula, or `None` when it has none for this tag.
 pub fn bottle_for(cfg: &Config, formula: &FormulaEntry) -> Option<BottleRef> {
     let sha256 = formula.bottle_checksum.clone()?;
@@ -180,6 +190,7 @@ pub fn bottle_for(cfg: &Config, formula: &FormulaEntry) -> Option<BottleRef> {
             .clone()
             .unwrap_or_else(|| cfg.bottle_domain.clone()),
         sha256,
+        manifest_digest: manifest_digest(formula),
     })
 }
 
@@ -613,6 +624,28 @@ mod tests {
             "stable_version": "3.10.0", "bottle_tag": ":all", "bottle_checksum": "cd"
         }));
         assert!(bottle_for(&cfg, &all).unwrap().tag.is_all());
+    }
+
+    #[test]
+    fn the_bottles_own_manifest_digest_wins_over_the_index_one() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = Config::for_test(tmp.path());
+        let digest = |extra: serde_json::Value| {
+            let mut v = json!({"stable_version": "1.0", "bottle_checksum": "ab"});
+            v.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            bottle_for(&cfg, &entry(v)).unwrap().manifest_digest
+        };
+        assert_eq!(digest(json!({})), None);
+        assert_eq!(
+            digest(json!({"bottle_index_checksum": "ee"})),
+            Some(ManifestDigest::Index("ee".into()))
+        );
+        assert_eq!(
+            digest(json!({"bottle_index_checksum": "ee", "bottle_manifest_checksum": "cc"})),
+            Some(ManifestDigest::Bottle("cc".into()))
+        );
     }
 
     #[test]
