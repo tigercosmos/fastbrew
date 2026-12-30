@@ -176,7 +176,7 @@ Cache naming (shared with Homebrew):
 - Keg: `$CELLAR/<name>/<pkg_version>/`. Contains the payload plus `INSTALL_RECEIPT.json`, `.brew/<name>.rb` (formula source snapshot, present in bottles), often `sbom.spdx.json`.
 - `$PREFIX/opt/<name>` -> relative symlink `../Cellar/<name>/<version>` (also for each alias and each oldname).
 - `$PREFIX/var/homebrew/linked/<name>` -> relative symlink `../../../Cellar/<name>/<version>`, present only when linked (not for keg-only).
-- `$PREFIX/var/homebrew/pinned/<name>` -> relative symlink to the pinned keg. `pinned_casks/<token>` likewise for casks.
+- `$PREFIX/var/homebrew/pinned/<name>` -> relative symlink to the pinned keg. `<name>` is the rack the keg is in, so a renamed formula may be pinned under its old name: Homebrew looks at the records of all `Formula#possible_names` (the name, the old names, the aliases). `pin` leaves an existing record alone, and pins the keg with the highest version scheme and version. `pinned_casks/<token>` likewise for casks.
 - Locks: `$PREFIX/var/homebrew/locks/<name>.formula.lock` (`flock(LOCK_EX|LOCK_NB)`), and `<token>.cask.lock` for casks. The locked path named in the error is the rack (`$CELLAR/<name>`) or `$PREFIX/Caskroom/<token>`, not the lock file. On contention Homebrew raises `OperationInProgressError` (`exceptions.rb`), printed as:
 
   ```text
@@ -541,6 +541,11 @@ is greater than the keg's and the pkg_versions differ, or the schemes are
 equal and the API pkg_version is greater; a keg that is the current version
 but is neither linked nor opt-linked nor pinned also counts as outdated.
 Pinned formulae are excluded from `upgrade` but shown by `outdated`.
+A disabled formula or cask is never outdated. A HEAD keg is outdated only once
+a stable release newer than the one it was built after exists
+(`Formula#head_version_outdated?`); upgrading it, `--fetch-HEAD`, and a formula
+that is still installed under its old name go to the Ruby `brew`.
+`--minimum-version` looks at the kegs below that version instead.
 
 ## 9. Output formats
 
@@ -641,7 +646,21 @@ exit status at 0.
 
 `list`: names in columns like `ls -C` on a TTY, one per line otherwise.
 `list --versions`: `name version [version ...]`. `outdated`: names; with
-`--verbose`: `name (installed) < current [pinned at x]`. Install progress:
+`--verbose`: `name (installed, installed) < current [pinned at x]`, and
+`token (installed) != current` for a cask. It exits 1 when a named package is
+outdated. `--json` means `--json=v2`; `v1` is refused. `--vulnerable` goes to
+the Ruby `brew`. `upgrade` prints its plan as `==> Would upgrade 2 outdated
+packages` (`1 requested outdated package` with names given), one
+`name  old -> new` line each in columns (`Formatter.version_changes`), then
+`==> 1 Pinned formula` and `==> 1 Deprecated or disabled package` sections;
+`==> Upgraded 2 outdated packages` follows once two or more were upgraded. The
+plan is only printed by `--dry-run` and by a bare `upgrade` without `--yes`.
+DIFFERENCE: Homebrew asks before it goes on when the plan holds packages that
+were not named, if both ends are a terminal; fastbrew never asks. DIFFERENCE:
+`upgrade <formula>` does not upgrade the outdated dependents of `<formula>`,
+nor reinstall those with broken linkage; a bare `upgrade` upgrades them like
+everything else. `install --dry-run` prints `==> Would install 1 formula:` and
+the same columns. Install progress:
 `==> Fetching hello`, `==> Downloading https://ghcr.io/v2/homebrew/core/hello/manifests/sha256:<digest>`, `Already downloaded: <path>` or a progress bar, `==> Pouring hello--2.12.3.arm64_tahoe.bottle.1.tar.gz`, `🍺  /opt/homebrew/Cellar/hello/2.12.3: 8 files, 186KB`. `Pouring` names the bottle, not the hashed cache file it was read from. Dependencies print `==> Installing dependencies for jq: oniguruma` then `==> Installing jq dependency: oniguruma`, and after everything `==> Installing jq`; with several formulae named, each gets its own heading listing only its own dependencies. DIFFERENCE: a formula that is both named on the command line and another named formula's dependency is installed once, as a requested formula, and is left out of the dependency headings and of `--dry-run`'s `Would install <n> dependencies for <formula>:` block. Homebrew builds one `FormulaInstaller` per named formula and lists such a formula in both places (its `print_dry_run_dependencies` takes a `skip_formula_names:` argument for exactly this, which `install` does not pass). Plan entries are keyed by full name, so `jq` and `user/repo/jq` stay two packages; because one rack cannot hold both, planning fails before anything is locked or fetched with `Error: Formulae with the same name from different taps cannot be installed at the same time:` followed by the two full names and a `brew uninstall <name>` hint. Homebrew has no message for the pair named in one run: it installs the first and then refuses the second in `install/check.rb` with "<name> was installed from the <tap> tap but you are trying to install it from the <tap> tap".
 
 DIFFERENCE: fastbrew applies that same check to every command that acts on an
@@ -688,7 +707,9 @@ text and make the command exit 1 without any extra line.
 `HOMEBREW_CASK_OPTS`, `HOMEBREW_DOWNLOAD_CONCURRENCY`,
 `HOMEBREW_CLEANUP_MAX_AGE_DAYS` (default 120),
 `HOMEBREW_CLEANUP_PERIODIC_FULL_DAYS` (default 30),
-`HOMEBREW_NO_CLEANUP_FORMULAE`, `HOMEBREW_NO_AUTOREMOVE`, `HOMEBREW_CURL_RETRIES`,
+`HOMEBREW_NO_CLEANUP_FORMULAE`, `HOMEBREW_NO_AUTOREMOVE`,
+`HOMEBREW_NO_ASK`, `HOMEBREW_UPGRADE_GREEDY`,
+`HOMEBREW_UPGRADE_GREEDY_CASKS` (`outdated` only), `HOMEBREW_CURL_RETRIES`,
 `HOMEBREW_NO_ANALYTICS` (fastbrew never sends analytics), `HOMEBREW_BAT`
 (ignored), `HOMEBREW_INSTALL_BADGE`.
 

@@ -21,6 +21,7 @@ use crate::keg::link::LinkOptions;
 use crate::keg::lock::{self, Lock};
 use crate::model::FormulaEntry;
 use crate::ops::plan::{self, Action, Already, Item};
+use crate::ops::upgrade::{VersionChange, version_changes};
 use crate::ops::{caveats, cleanup, postinstall, receipt};
 use crate::output;
 use crate::resolve;
@@ -268,14 +269,18 @@ fn print_dry_run(cfg: &Config, plan: &Plan, opts: &InstallOptions, mode: Mode) {
     };
     // In the order the user named them, and once each: a formula that is both
     // requested and another root's dependency is one item, not two.
-    let requested: Vec<String> = plan
+    let requested: Vec<VersionChange> = plan
         .roots
         .iter()
         .filter_map(|root| {
             plan.items
                 .iter()
                 .find(|i| i.requested && i.formula.full_name() == *root)
-                .map(|i| i.name().to_string())
+                .map(|i| VersionChange {
+                    name: i.formula.full_name(),
+                    old_version: None,
+                    new_version: i.pkg_version(),
+                })
         })
         .collect();
     if !requested.is_empty() {
@@ -283,7 +288,7 @@ fn print_dry_run(cfg: &Config, plan: &Plan, opts: &InstallOptions, mode: Mode) {
             "Would {verb} {}:",
             pluralize("formula", requested.len())
         ));
-        println!("{}", requested.join(" "));
+        println!("{}", version_changes(&requested).join("\n"));
     }
 
     for root in &plan.roots {
@@ -296,10 +301,10 @@ fn print_dry_run(cfg: &Config, plan: &Plan, opts: &InstallOptions, mode: Mode) {
             continue;
         }
         for (verb, wanted) in [("install", Action::Install), ("upgrade", Action::Upgrade)] {
-            let group: Vec<String> = deps
+            let group: Vec<VersionChange> = deps
                 .iter()
                 .filter(|i| i.action == wanted)
-                .map(|i| dry_run_description(cfg, i))
+                .map(|i| dependency_change(cfg, i))
                 .collect();
             if group.is_empty() {
                 continue;
@@ -308,19 +313,21 @@ fn print_dry_run(cfg: &Config, plan: &Plan, opts: &InstallOptions, mode: Mode) {
                 "Would {verb} {} for {root}:",
                 pluralize("dependency", group.len())
             ));
-            println!("{}", crate::ops::upgrade::format_upgrade_summary(&group));
+            println!("{}", version_changes(&group).join("\n"));
         }
     }
 }
 
-/// `Upgrade.upgrade_formula`'s dry-run label: `name old -> new` for something
-/// already installed, `name version` otherwise.
-fn dry_run_description(cfg: &Config, item: &Item) -> String {
-    let name = item.formula.full_name();
-    let new = item.pkg_version();
-    match keg::latest_keg(cfg, item.name()).map(|k| k.version.to_string()) {
-        Some(current) if current != new => format!("{name} {current} -> {new}"),
-        _ => format!("{name} {new}"),
+/// `Upgrade.formula_version_change`: the installed version only when it is
+/// another one.
+fn dependency_change(cfg: &Config, item: &Item) -> VersionChange {
+    let new_version = item.pkg_version();
+    VersionChange {
+        name: item.formula.full_name(),
+        old_version: keg::latest_keg(cfg, item.name())
+            .map(|k| k.version.to_string())
+            .filter(|current| *current != new_version),
+        new_version,
     }
 }
 

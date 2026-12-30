@@ -307,7 +307,8 @@ pub struct LeavesArgs {
 pub struct OutdatedArgs {
     #[arg(value_name = "formula|cask")]
     pub names: Vec<String>,
-    #[arg(long, visible_alias = "formulae")]
+    // Homebrew: `conflicts "--formula", "--cask"`.
+    #[arg(long, visible_alias = "formulae", conflicts_with = "cask")]
     pub formula: bool,
     #[arg(long, visible_alias = "casks")]
     pub cask: bool,
@@ -322,6 +323,18 @@ pub struct OutdatedArgs {
     pub greedy_latest: bool,
     #[arg(long)]
     pub greedy_auto_updates: bool,
+    /// Only list a package whose installed version is below this.
+    #[arg(long, visible_alias = "min-version", value_name = "version")]
+    pub minimum_version: Option<String>,
+    /// Only formulae with known vulnerabilities (delegates to brew).
+    #[arg(long, conflicts_with = "cask")]
+    pub vulnerable: bool,
+    /// Only vulnerabilities of at least this severity (delegates to brew).
+    #[arg(long, requires = "vulnerable")]
+    pub severity: Option<String>,
+    /// Check HEAD installations against upstream (delegates to brew).
+    #[arg(long = "fetch-HEAD")]
+    pub fetch_head: bool,
 }
 
 #[derive(Args, Debug)]

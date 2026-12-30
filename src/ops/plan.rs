@@ -379,7 +379,7 @@ pub fn already_installed(cfg: &Config, formula: &FormulaEntry, only_dependencies
     }
     let full_name = formula.full_name();
     let pkg_version = formula.pkg_version();
-    let pinned = keg::is_pinned(cfg, name);
+    let pinned = keg::installed::is_pinned(cfg, formula);
     let outdated = is_outdated(cfg, formula);
     let unpin = if pinned {
         format!("brew unpin {full_name} && ")

@@ -1,18 +1,17 @@
-//! `upgrade` for formulae: install the new version, unlink the old, relink,
-//! migrate pinned/linked state, then clean up old kegs unless
-//! `HOMEBREW_NO_INSTALL_CLEANUP`.
+//! `upgrade` for formulae: work out what is outdated, print the plan, and
+//! install the new versions over the old ones.
 //!
-//! Ports `Homebrew::Upgrade` (`upgrade.rb`) and the outdated/pinned partition
-//! of `cmd/upgrade.rb#upgrade_outdated_formulae`.
+//! Ports the outdated/pinned partition and the summaries of `cmd/upgrade.rb`
+//! and `cmd/upgrade/*.rb`, and `Homebrew::Upgrade` (`upgrade.rb`).
 
 use crate::api::index::Index;
 use crate::config::Config;
 use crate::error::{Error, Result};
-use crate::keg;
+use crate::keg::{self, Keg, installed};
 use crate::model::FormulaEntry;
 use crate::ops::install::{self, InstallOptions, Mode, pluralize};
 use crate::ops::outdated::{self, OutdatedFormula};
-use crate::ops::plan;
+use crate::ops::{cleanup, plan};
 use crate::output;
 
 #[derive(Debug, Clone, Default)]
@@ -21,7 +20,18 @@ pub struct UpgradeOptions {
     pub force: bool,
     pub quiet: bool,
     pub verbose: bool,
-    pub greedy: bool,
+    /// `--yes`: Homebrew skips the plan along with the prompt.
+    pub no_ask: bool,
+    /// `--minimum-version`: leave a formula alone that is not below this.
+    pub minimum_version: Option<String>,
+}
+
+/// `VersionChange`: one package of an install or upgrade summary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VersionChange {
+    pub name: String,
+    pub old_version: Option<String>,
+    pub new_version: String,
 }
 
 /// Empty `roots` means everything outdated.
@@ -36,44 +46,32 @@ pub fn upgrade_formulae(
     opts: &UpgradeOptions,
 ) -> Result<()> {
     let named = !roots.is_empty();
-    let names: Vec<String> = roots.iter().map(|f| f.name.clone()).collect();
-    let outdated = outdated::outdated_formulae(cfg, index, Some(&names))?;
-
     // `ofail`ed blocks: Homebrew prints them and then exits 1. Collecting them
     // lets fastbrew reproduce both the text and the exit status through one
     // `Result`, without printing anything twice.
     let mut failures: Vec<String> = Vec::new();
-    if named {
-        failures.extend(report_not_outdated(cfg, roots, opts));
-    }
-    if outdated.is_empty() {
-        return finish(failures);
-    }
-
+    let outdated = if named {
+        select_named(cfg, roots, opts, &mut failures)
+    } else {
+        outdated::outdated_formulae(cfg, index)
+    };
     let (pinned, upgradeable): (Vec<_>, Vec<_>) = outdated.into_iter().partition(|f| f.pinned);
 
-    // The formula to upgrade each rack to: the entry the user named, else the
-    // one the rack's receipt points at. Resolving everything up front, and
-    // checking that a bottle exists, means a formula only the Ruby `brew` can
-    // build (no bottle for this platform, a tap formula `rubylite` cannot
-    // read) hands the whole command over before any output or any keg is
-    // touched. `brew upgrade` then re-derives the outdated set itself. A dry
-    // run needs no bottle, exactly as Homebrew's does not.
-    let mut targets: Vec<(&OutdatedFormula, FormulaEntry)> = Vec::new();
+    // Checking everything up front means a formula only the Ruby `brew` can
+    // upgrade (built from HEAD, no bottle for this platform, still installed
+    // under its old name) hands the whole command over before any output or
+    // any keg is touched. `brew upgrade` then derives the outdated set itself.
+    // A dry run needs no bottle, exactly as Homebrew's does not.
+    let mut targets: Vec<&OutdatedFormula> = Vec::new();
     for formula in &upgradeable {
-        let entry = match roots.iter().find(|r| r.name == formula.name) {
-            Some(root) => root.clone(),
-            None => match crate::resolve::resolve_installed(cfg, index, &formula.name) {
-                Ok(entry) => entry,
-                Err(e @ Error::NeedsDelegation { .. }) => return Err(e),
-                Err(e) => {
-                    failures.push(format!("{}: {e}", formula.name));
-                    continue;
-                }
-            },
-        };
         if !opts.dry_run {
-            match plan::require_bottle(cfg, &entry) {
+            if formula.head {
+                return Err(delegate(formula, "was installed with `--HEAD`"));
+            }
+            if let Some(old) = &formula.needs_migration {
+                return Err(delegate(formula, &format!("has to be migrated from {old}")));
+            }
+            match plan::require_bottle(cfg, &formula.entry) {
                 Ok(_) => {}
                 Err(e @ Error::NeedsDelegation { .. }) => return Err(e),
                 Err(e) => {
@@ -82,77 +80,77 @@ pub fn upgrade_formulae(
                 }
             }
         }
-        targets.push((formula, entry));
+        targets.push(formula);
     }
 
-    if upgradeable.is_empty() {
-        if !opts.quiet {
-            output::ohai("No packages to upgrade");
-        }
-    } else {
-        let verb = if opts.dry_run {
-            "Would upgrade"
-        } else {
-            "Upgrading"
-        };
-        output::ohai(&format!(
-            "{verb} {} outdated {}:",
-            upgradeable.len(),
-            packages(upgradeable.len())
-        ));
-        println!("{}", format_upgrade_summary(&descriptions(&upgradeable)));
-    }
-
-    if !pinned.is_empty() {
-        let block = format!(
-            "Not upgrading {} pinned {}:\n{}",
+    if named && !pinned.is_empty() {
+        // Naming a pinned formula explicitly is an error; a bare `upgrade`
+        // only lists it.
+        output::ofail(&format!(
+            "Not upgrading {} pinned {}:",
             pinned.len(),
-            packages(pinned.len()),
-            pinned
-                .iter()
-                .map(|f| format!("{} {}", f.name, f.current_version))
-                .collect::<Vec<_>>()
-                .join(", ")
-        );
-        // Naming a pinned formula explicitly is an error (`ofail`); a bare
-        // `upgrade` only warns.
-        if named {
-            failures.push(block);
-        } else {
-            let (message, list) = block.split_once('\n').unwrap_or((&block, ""));
-            output::opoo(message);
-            println!("{list}");
-        }
+            packages(pinned.len())
+        ));
     }
-
-    if upgradeable.is_empty() || opts.dry_run {
+    let summary = Summary {
+        version_changes: targets.iter().map(|f| version_change(cfg, f)).collect(),
+        pinned: pinned.iter().map(|f| version_change(cfg, f)).collect(),
+        deprecated_or_disabled: targets
+            .iter()
+            .copied()
+            .chain(&pinned)
+            .filter_map(|f| {
+                let status = f.entry.deprecate_disable()?;
+                let kind = if status.deprecated {
+                    "deprecated"
+                } else {
+                    "disabled"
+                };
+                Some(format!("{} ({kind})", f.name))
+            })
+            .collect(),
+        named,
+    };
+    // `UpgradeCmd#preview_upgrades`: with names given, Homebrew only shows the
+    // plan when it asks about packages that were not named.
+    let show_plan = opts.dry_run || !(opts.no_ask || named);
+    if opts.dry_run || !opts.no_ask {
+        let entries: Vec<FormulaEntry> = targets.iter().map(|f| f.entry.clone()).collect();
+        cleanup::preview_cleanup_after_install(cfg, index, &entries);
+    }
+    if show_plan {
+        summary.print("Would upgrade");
+    }
+    if opts.dry_run {
         return finish(failures);
     }
 
-    for (formula, entry) in targets {
+    let mut upgraded = Vec::new();
+    for (formula, change) in targets.iter().zip(&summary.version_changes) {
         if !opts.quiet {
             output::ohai(&format!("Upgrading {}", formula.name));
             // `Upgrade.print_upgrade_message` joins the (empty) option list
             // after the version transition, so the line ends in a space.
-            println!("  {} ", version_transition(cfg, formula));
+            let old = change.old_version.as_deref().unwrap_or_default();
+            let space = if old.is_empty() { "" } else { " " };
+            println!("  {old}{space}-> {} ", change.new_version);
         }
         let install_opts = InstallOptions {
             force: opts.force,
             quiet: opts.quiet,
             verbose: opts.verbose,
-            // `installed_on_request` is carried over from the old receipt.
-            on_request: crate::deps::installed_on_request(cfg, &formula.name),
+            on_request: installed_on_request(cfg, &formula.entry),
             ..Default::default()
         };
         let result = install::install_formulae_with(
             cfg,
             index,
-            std::slice::from_ref(&entry),
+            std::slice::from_ref(&formula.entry),
             &install_opts,
             Mode { upgrade: true },
         );
         match result {
-            Ok(()) => migrate_pin(cfg, &formula.name),
+            Ok(()) => upgraded.push(change.clone()),
             // A dependency without a bottle surfaces here, past the root
             // check above: still the Ruby `brew`'s job, not an `ofail`.
             Err(e @ Error::NeedsDelegation { .. }) => return Err(e),
@@ -160,7 +158,130 @@ pub fn upgrade_formulae(
         }
     }
 
+    let entries: Vec<FormulaEntry> = targets.iter().map(|f| f.entry.clone()).collect();
+    cleanup::cleanup_after_install(cfg, index, &entries, &[]);
+
+    // `show_final_upgrade_summary`: what was done, once it was more than one
+    // package; the other sections only if the plan has not shown them.
+    if upgraded.len() >= 2 || !show_plan {
+        let several = upgraded.len() >= 2;
+        Summary {
+            version_changes: if several { upgraded } else { vec![] },
+            ..summary
+        }
+        .print("Upgraded");
+    }
     finish(failures)
+}
+
+/// The formulae of the command line that are outdated. Each of the others gets
+/// a notice, or a failure when it is not installed at all.
+fn select_named(
+    cfg: &Config,
+    roots: &[FormulaEntry],
+    opts: &UpgradeOptions,
+    failures: &mut Vec<String>,
+) -> Vec<OutdatedFormula> {
+    let mut out = Vec::new();
+    for entry in roots {
+        let full_name = entry.full_name();
+        let head = installed::is_head_install(cfg, &entry.name);
+        let Some(formula) = outdated::check(cfg, entry, head, None) else {
+            let newest = installed::installed_kegs(cfg, entry)
+                .into_iter()
+                .max_by(Keg::cmp_scheme_and_version);
+            match newest {
+                None => failures.push(format!("{full_name} not installed")),
+                Some(k) if !opts.quiet => {
+                    output::opoo(&format!("{full_name} {} already installed", k.version));
+                }
+                Some(_) => {}
+            }
+            continue;
+        };
+        if let Some(minimum) = &opts.minimum_version
+            && outdated::kegs_below(cfg, entry, minimum).is_empty()
+        {
+            if !opts.quiet {
+                output::opoo(&format!(
+                    "Not upgrading {full_name}, the installed version is not below \
+                     the minimum version {minimum}"
+                ));
+            }
+            continue;
+        }
+        out.push(formula);
+    }
+    out
+}
+
+fn delegate(formula: &OutdatedFormula, reason: &str) -> Error {
+    Error::NeedsDelegation {
+        reason: format!("{} {reason}", formula.name),
+    }
+}
+
+/// `Upgrade.create_formula_installer`: the opt-linked keg says whether the
+/// formula was asked for; without one it counts as asked for.
+fn installed_on_request(cfg: &Config, entry: &FormulaEntry) -> bool {
+    opt_keg(cfg, entry).is_none_or(|keg| keg.receipt().is_ok_and(|r| r.installed_on_request))
+}
+
+/// The keg `opt/<name>` points at (`Formula#optlinked?`).
+fn opt_keg(cfg: &Config, entry: &FormulaEntry) -> Option<Keg> {
+    keg::keg_at_record(cfg, &cfg.opt_record(&entry.name))
+}
+
+/// `UpgradeCmd#formula_version_changes`: from the opt-linked version, if any.
+fn version_change(cfg: &Config, formula: &OutdatedFormula) -> VersionChange {
+    VersionChange {
+        name: formula.name.clone(),
+        old_version: opt_keg(cfg, &formula.entry).map(|k| k.version.to_string()),
+        new_version: if formula.head {
+            "latest HEAD".into()
+        } else {
+            formula.entry.pkg_version()
+        },
+    }
+}
+
+/// `UpgradeCmd::FinalUpgradeSummary` and `#show_final_upgrade_summary`.
+struct Summary {
+    version_changes: Vec<VersionChange>,
+    pinned: Vec<VersionChange>,
+    deprecated_or_disabled: Vec<String>,
+    named: bool,
+}
+
+impl Summary {
+    fn print(&self, action: &str) {
+        let count = self.version_changes.len();
+        let requested = if self.named { "requested " } else { "" };
+        section(
+            &format!("{action} {count} {requested}outdated {}", packages(count)),
+            &version_changes(&self.version_changes),
+        );
+        let pinned = self.pinned.len();
+        section(
+            &pluralize("Pinned formula", pinned),
+            &version_changes(&self.pinned),
+        );
+        let deprecated = self.deprecated_or_disabled.len();
+        section(
+            &format!(
+                "{deprecated} Deprecated or disabled {}",
+                packages(deprecated)
+            ),
+            &self.deprecated_or_disabled,
+        );
+    }
+}
+
+fn section(title: &str, lines: &[String]) {
+    if !lines.is_empty() {
+        output::ohai(title);
+        println!("{}", lines.join("\n"));
+    }
 }
 
 /// Turn the collected `ofail` blocks into one error, so they print exactly once
@@ -173,137 +294,123 @@ fn finish(failures: Vec<String>) -> Result<()> {
     }
 }
 
-/// `cmd/upgrade.rb`: named formulae that are not outdated get a notice, and a
-/// name that is not installed at all is an `ofail`.
-fn report_not_outdated(cfg: &Config, roots: &[FormulaEntry], opts: &UpgradeOptions) -> Vec<String> {
-    let mut failures = Vec::new();
-    for formula in roots {
-        let name = &formula.name;
-        if !outdated::outdated_kegs_for(cfg, formula).is_empty() {
-            continue;
-        }
-        match keg::latest_keg(cfg, name) {
-            None => failures.push(format!("{name} not installed")),
-            Some(k) if !opts.quiet => {
-                output::opoo(&format!("{name} {} already installed", k.version));
-            }
-            Some(_) => {}
-        }
-    }
-    failures
+/// `Formatter.version_changes`: `name old -> new` or `name version`, in
+/// columns. Versions too long for the terminal are cut; redirected output has
+/// them in full.
+pub fn version_changes(changes: &[VersionChange]) -> Vec<String> {
+    let width = output::stdout_is_tty().then(output::terminal_width);
+    align_version_changes(changes, width)
 }
 
-/// `cmd/upgrade.rb#formula_upgrade_descriptions`.
-fn descriptions(outdated: &[OutdatedFormula]) -> Vec<String> {
-    outdated
+fn align_version_changes(changes: &[VersionChange], width: Option<usize>) -> Vec<String> {
+    let len = |s: &str| s.chars().count();
+    let name_width = changes.iter().map(|c| len(&c.name)).max().unwrap_or(0);
+    let separator = if changes.len() == 1 { " " } else { "  " };
+    let first = |c: &VersionChange| len(c.old_version.as_ref().unwrap_or(&c.new_version));
+    let mut old_width = changes.iter().map(first).max().unwrap_or(0);
+    let mut new_width = changes
         .iter()
-        .map(|f| {
-            format!(
-                "{} {} -> {}",
-                f.name,
-                f.installed_versions.last().cloned().unwrap_or_default(),
-                f.current_version
-            )
+        .filter(|c| c.old_version.is_some())
+        .map(|c| len(&c.new_version))
+        .max()
+        .unwrap_or(0);
+    if let Some(width) = width {
+        const ARROW: usize = 4;
+        // Room for XXX.YYY.ZZZ and "...", even if a narrow terminal must wrap.
+        const MINIMUM: usize = 14;
+        let arrow = if new_width > 0 { ARROW } else { 0 };
+        let available = width.saturating_sub(name_width + separator.len() + arrow);
+        // Share the space evenly, but let a long version use what a short one
+        // leaves over.
+        old_width = old_width.min(
+            available
+                .saturating_sub(new_width)
+                .max(available / 2)
+                .max(MINIMUM),
+        );
+        new_width = available.saturating_sub(old_width).max(MINIMUM);
+    }
+    let truncate = |s: &str, max: usize| {
+        if len(s) <= max {
+            return s.to_string();
+        }
+        let kept: String = s.chars().take(max.saturating_sub(3)).collect();
+        format!("{kept}...")
+    };
+    changes
+        .iter()
+        .map(|c| {
+            let versions = match &c.old_version {
+                None => truncate(&c.new_version, old_width),
+                Some(old) => format!(
+                    "{:old_width$} -> {}",
+                    truncate(old, old_width),
+                    truncate(&c.new_version, new_width)
+                ),
+            };
+            let line = format!("{:name_width$}{separator}{versions}", c.name);
+            line.trim_end().to_string()
         })
         .collect()
 }
 
-fn version_transition(cfg: &Config, formula: &OutdatedFormula) -> String {
-    match keg::linked_keg(cfg, &formula.name) {
-        Some(k) => format!("{} -> {}", k.version, formula.current_version),
-        None => format!("-> {}", formula.current_version),
-    }
-}
-
-/// `Upgrade.format_upgrade_summary`: a single entry is printed as is, several
-/// are column-aligned on the name and the old version.
-pub fn format_upgrade_summary(upgrades: &[String]) -> String {
-    if upgrades.len() < 2 {
-        return upgrades.join("\n");
-    }
-    let name_width = upgrades
-        .iter()
-        .map(|u| u.split_once(' ').map(|(n, _)| n.len()).unwrap_or(u.len()))
-        .max()
-        .unwrap_or(0);
-    let old_width = upgrades
-        .iter()
-        .filter_map(|u| u.split_once(' ').map(|(_, v)| v))
-        .filter_map(|versions| versions.split_once(" -> ").map(|(old, _)| old.len()))
-        .max()
-        .unwrap_or(0);
-    upgrades
-        .iter()
-        .map(|u| {
-            let (name, versions) = match u.split_once(' ') {
-                Some((n, v)) => (n, v),
-                None => return u.clone(),
-            };
-            if versions.is_empty() {
-                return name.to_string();
-            }
-            match versions.split_once(" -> ") {
-                Some((old, new)) => format!(
-                    "{:name_width$}  {:old_width$} -> {new}",
-                    name,
-                    old,
-                    name_width = name_width,
-                    old_width = old_width
-                ),
-                None => format!("{name:name_width$}  {versions}"),
-            }
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
-/// `FormulaPin#pin_at`: keep a pin pointing at a keg that still exists.
-fn migrate_pin(cfg: &Config, name: &str) {
-    let record = cfg.pinned_record(name);
-    if !record.is_symlink() {
-        return;
-    }
-    if std::fs::canonicalize(&record).is_ok_and(|p| p.is_dir()) {
-        return;
-    }
-    let Some(latest) = keg::latest_keg(cfg, name) else {
-        let _ = std::fs::remove_file(&record);
-        return;
-    };
-    let _ = std::fs::remove_file(&record);
-    let _ = keg::make_relative_symlink(&record, &latest.path);
-}
-
 /// `Utils.pluralize("package", n)` without the count, which the headers above
 /// print themselves.
-fn packages(count: usize) -> String {
-    pluralize("package", count)
-        .split_once(' ')
-        .map(|(_, stem)| stem.to_string())
-        .unwrap_or_default()
+fn packages(count: usize) -> &'static str {
+    if count == 1 { "package" } else { "packages" }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn change(name: &str, old: Option<&str>, new: &str) -> VersionChange {
+        VersionChange {
+            name: name.into(),
+            old_version: old.map(str::to_string),
+            new_version: new.into(),
+        }
+    }
+
     #[test]
-    fn a_single_upgrade_is_printed_verbatim() {
+    fn a_single_change_is_not_padded() {
         assert_eq!(
-            format_upgrade_summary(&["jq 1.8.1 -> 1.8.2".to_string()]),
-            "jq 1.8.1 -> 1.8.2"
+            align_version_changes(&[change("jq", Some("1.8.1"), "1.8.2")], None),
+            ["jq 1.8.1 -> 1.8.2"]
+        );
+        assert_eq!(
+            align_version_changes(&[change("jq", None, "1.8.2")], None),
+            ["jq 1.8.2"]
         );
     }
 
     #[test]
-    fn several_upgrades_are_column_aligned() {
-        let summary = format_upgrade_summary(&[
-            "jq 1.8.1 -> 1.8.2".to_string(),
-            "oniguruma 6.9.9 -> 6.9.10".to_string(),
-        ]);
+    fn several_changes_are_column_aligned() {
         assert_eq!(
-            summary,
-            "jq         1.8.1 -> 1.8.2\noniguruma  6.9.9 -> 6.9.10"
+            align_version_changes(
+                &[
+                    change("jq", Some("1.8.1"), "1.8.2"),
+                    change("oniguruma", Some("6.9.10"), "6.9.11"),
+                    change("xz", None, "5.8"),
+                ],
+                None
+            ),
+            [
+                "jq         1.8.1  -> 1.8.2",
+                "oniguruma  6.9.10 -> 6.9.11",
+                "xz         5.8",
+            ]
         );
+    }
+
+    #[test]
+    fn long_versions_are_cut_to_the_terminal() {
+        let long = "2026-01-02-0123456789abcdef0123456789abcdef";
+        let lines = align_version_changes(&[change("tool", Some(long), long)], Some(60));
+        assert_eq!(lines[0].len(), 60);
+        assert_eq!(lines[0].matches("...").count(), 2);
+        // Without a terminal they stay whole.
+        let lines = align_version_changes(&[change("tool", Some(long), long)], None);
+        assert_eq!(lines[0], format!("tool {long} -> {long}"));
     }
 }

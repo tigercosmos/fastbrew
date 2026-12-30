@@ -268,17 +268,63 @@ pub struct UpgradeArgs {
     /// Quarantine a cask's download and staged files (the default).
     #[arg(long, conflicts_with = "no_quarantine")]
     pub quarantine: bool,
+    /// Only upgrade a package whose installed version is below this.
+    #[arg(long, visible_alias = "min-version", value_name = "version")]
+    pub minimum_version: Option<String>,
+    /// Only formulae with known vulnerabilities (delegates to brew).
+    #[arg(long, conflicts_with = "cask")]
+    pub vulnerable: bool,
+    /// Only vulnerabilities of at least this severity (delegates to brew).
+    #[arg(long, requires = "vulnerable")]
+    pub severity: Option<String>,
+    /// Check HEAD installations against upstream (delegates to brew).
+    #[arg(long = "fetch-HEAD", conflicts_with = "cask")]
+    pub fetch_head: bool,
+    /// Do not print the plan before upgrading.
+    #[arg(short = 'y', long, visible_alias = "no-ask")]
+    pub yes: bool,
+    #[arg(long, hide = true, conflicts_with = "yes")]
+    pub ask: bool,
 }
 
 pub fn upgrade(ctx: &Ctx, args: &UpgradeArgs) -> Result<()> {
+    if args.ask {
+        return Err(Error::user(
+            "Calling the `--ask` switch is disabled. Use the default behaviour instead.",
+        ));
+    }
+    if args.minimum_version.is_some() && args.names.len() != 1 {
+        return Err(Error::user(
+            "Invalid usage: `--minimum-version` requires exactly one formula or cask argument.",
+        ));
+    }
+    if args.vulnerable {
+        return ctx.delegate("`--vulnerable` needs the Ruby `brew`'s OSV.dev scanner");
+    }
+    if args.fetch_head {
+        return ctx.delegate("`--fetch-HEAD` needs the Ruby formula DSL");
+    }
     crate::update::auto_update_if_needed(&ctx.cfg, "upgrade", &args.names);
     let index = ctx.index()?;
-    let (formulae, casks) = partition(
-        ctx,
-        &args.names,
-        kind_of(args.formula, args.cask),
-        Some("upgrade"),
-    )?;
+    // A name nothing goes by does not stop the others; it is reported last.
+    let mut formulae = Vec::new();
+    let mut casks = Vec::new();
+    let mut unavailable = Vec::new();
+    for name in &args.names {
+        match partition(
+            ctx,
+            std::slice::from_ref(name),
+            kind_of(args.formula, args.cask),
+            Some("upgrade"),
+        ) {
+            Ok((f, c)) => {
+                formulae.extend(f);
+                casks.extend(c);
+            }
+            Err(e @ Error::NeedsDelegation { .. }) => return Err(e),
+            Err(e) => unavailable.push(e),
+        }
+    }
     let want_formulae = !args.cask || args.formula;
     let want_casks = !args.formula || args.cask;
 
@@ -288,9 +334,27 @@ pub fn upgrade(ctx: &Ctx, args: &UpgradeArgs) -> Result<()> {
             force: args.force,
             quiet: ctx.quiet,
             verbose: ctx.verbose,
-            greedy: args.greedy,
+            no_ask: args.yes || crate::config::env_flag("HOMEBREW_NO_ASK"),
+            minimum_version: args.minimum_version.clone(),
         };
-        crate::ops::upgrade::upgrade_formulae(&ctx.cfg, index, &formulae, &opts)?;
+        match crate::ops::upgrade::upgrade_formulae(&ctx.cfg, index, &formulae, &opts) {
+            Err(e @ Error::NeedsDelegation { .. }) => return Err(e),
+            // One failed formula does not keep the casks from upgrading.
+            Err(e) => output::ofail(&e.to_string()),
+            Ok(()) => {}
+        }
+    }
+    if let Some(minimum) = &args.minimum_version {
+        casks.retain(|cask| {
+            let below = crate::ops::outdated::cask_installed_below(&ctx.cfg, &cask.token, minimum);
+            if !below && !ctx.quiet {
+                output::opoo(&format!(
+                    "Not upgrading {}, the installed version is not below the minimum version {minimum}",
+                    cask.token
+                ));
+            }
+            below
+        });
     }
     if want_casks && (args.names.is_empty() || !casks.is_empty()) {
         let quarantine = if args.quarantine {
@@ -309,12 +373,18 @@ pub fn upgrade(ctx: &Ctx, args: &UpgradeArgs) -> Result<()> {
             ..Default::default()
         };
         let greedy = crate::cask::install::Greedy {
-            all: args.greedy,
+            all: args.greedy || crate::config::env_flag("HOMEBREW_UPGRADE_GREEDY"),
             latest: args.greedy_latest,
             auto_updates: args.greedy_auto_updates,
         };
+        let before = installed_cask_versions(ctx);
         crate::cask::install::upgrade_casks(&ctx.cfg, index, &casks, greedy, &opts)?;
+        clean_changed_casks(ctx, &before, &[])?;
     }
+    for error in unavailable {
+        output::ofail(&error.to_string());
+    }
+    crate::ops::cleanup::periodic_cleanup(&ctx.cfg, index, args.dry_run);
     Ok(())
 }
 
@@ -711,19 +781,19 @@ pub fn pin(ctx: &Ctx, args: &PinArgs, pin_it: bool) -> Result<()> {
         let action = if pin_it { "pin" } else { "unpin" };
         resolve::check_installed_tap(&ctx.cfg, name, &formula, action)?;
         let full = formula.full_name();
-        let pinned = crate::keg::is_pinned(&ctx.cfg, &formula.name);
+        let pinned = installed::is_pinned(&ctx.cfg, &formula);
         // `Formula#pinnable?`: there has to be a keg to pin.
-        let pinnable = !crate::keg::installed_kegs(&ctx.cfg, &formula.name).is_empty();
+        let pinnable = !installed::installed_kegs(&ctx.cfg, &formula).is_empty();
         if pin_it {
             if pinned {
                 output::opoo(&format!("{full} already pinned"));
             } else if !pinnable {
                 output::ofail(&format!("{full} not installed"));
             } else {
-                crate::ops::pin::pin(&ctx.cfg, &formula.name)?;
+                crate::ops::pin::pin(&ctx.cfg, &formula)?;
             }
         } else if pinned {
-            crate::ops::pin::unpin(&ctx.cfg, &formula.name)?;
+            crate::ops::pin::unpin(&ctx.cfg, &formula)?;
         } else if !pinnable {
             // `cmd/unpin.rb` uses `onoe`, which does not set the exit status.
             output::onoe(&format!("{full} not installed"));

@@ -1744,105 +1744,106 @@ pub fn leaves(ctx: &Ctx, args: &LeavesArgs) -> Result<()> {
 // outdated / missing / options / which-formula
 // ---------------------------------------------------------------------------
 
-/// Installed formulae that came from a third-party tap.
-///
-/// `ops::outdated` compares against the packages API, which knows nothing
-/// about them, so their kegs are compared against the tap metadata instead
-/// (`Formula#outdated_kegs` with the tap's version).
-fn outdated_tap_formulae(
-    ctx: &Ctx,
-    names: Option<&[String]>,
-) -> Vec<outdated_ops::OutdatedFormula> {
-    use crate::version::PkgVersion;
-    let taps = ctx.taps();
-    if taps.is_empty() {
-        return vec![];
-    }
-    let mut out = Vec::new();
-    for entry in taps.all_formulae() {
-        if let Some(wanted) = names
-            && !wanted
-                .iter()
-                .any(|n| *n == entry.name || *n == entry.full_name())
-        {
-            continue;
-        }
-        let kegs = keg::installed_kegs(&ctx.cfg, &entry.name);
-        if kegs.is_empty() {
-            continue;
-        }
-        // The keg has to have come from this tap, not from the core API.
-        let from_tap = kegs.iter().any(|k| {
-            k.receipt()
-                .ok()
-                .and_then(|r| r.tap().map(str::to_string))
-                .is_some_and(|t| t.eq_ignore_ascii_case(&entry.tap))
-        });
-        if !from_tap {
-            continue;
-        }
-        let current = PkgVersion::parse(&entry.pkg_version());
-        if current.version.as_str().is_empty() {
-            continue;
-        }
-        if kegs.iter().any(|k| k.version >= current) {
-            continue;
-        }
-        out.push(outdated_ops::OutdatedFormula {
-            name: entry.name.clone(),
-            installed_versions: kegs.iter().map(|k| k.version.to_string()).collect(),
-            current_version: current.to_string(),
-            pinned: keg::is_pinned(&ctx.cfg, &entry.name),
-            pinned_version: outdated_ops::pinned_version(&ctx.cfg, &entry.name),
-        });
-    }
-    out
-}
-
 pub fn outdated(ctx: &Ctx, args: &OutdatedArgs) -> Result<()> {
-    crate::update::auto_update_if_needed(&ctx.cfg, "outdated", &args.names);
-    let index = ctx.index()?;
-    let names = (!args.names.is_empty()).then(|| args.names.clone());
-    let greedy = args.greedy || args.greedy_latest || args.greedy_auto_updates;
-
-    let formulae = if args.cask && !args.formula {
-        vec![]
-    } else {
-        let mut all = outdated_ops::outdated_formulae(&ctx.cfg, index, names.as_deref())?;
-        all.extend(outdated_tap_formulae(ctx, names.as_deref()));
-        all.sort_by(|a, b| a.name.cmp(&b.name));
-        all.dedup_by(|a, b| a.name == b.name);
-        all
-    };
-    let casks = if args.formula && !args.cask {
-        vec![]
-    } else {
-        let mut all = outdated_ops::outdated_casks(&ctx.cfg, index, names.as_deref(), greedy)?;
-        // `Cask#outdated_version` splits the two greedy switches: a
-        // `version :latest` cask needs `--greedy-latest`, an `auto_updates`
-        // one `--greedy-auto-updates`, and `--greedy` covers both. The sweep
-        // above only knows the union, so narrow it back down here.
-        if greedy && !args.greedy {
-            all.retain(|o| match index.cask(&o.token) {
-                Some(cask) if cask.is_latest() => args.greedy_latest,
-                Some(cask) if cask.auto_updates => args.greedy_auto_updates,
-                _ => true,
-            });
-        }
-        all
-    };
-
-    if let Some(version) = &args.json {
-        if version == "v1" {
+    let minimum = args.minimum_version.as_deref();
+    if minimum.is_some() && args.names.len() != 1 {
+        return Err(Error::user(
+            "Invalid usage: `--minimum-version` requires exactly one formula or cask argument.",
+        ));
+    }
+    match args.json.as_deref() {
+        None | Some("v2") => {}
+        Some("v1") => {
             return Err(Error::user(
-                "`fastbrew outdated --json=v1` is no longer supported. Use fastbrew outdated --json=v2 instead.",
+                "`brew outdated --json=v1` is no longer supported. Use brew outdated --json=v2 instead.",
             ));
         }
+        Some(other) => {
+            return Err(Error::user(format!(
+                "Invalid usage: invalid JSON version: {other}"
+            )));
+        }
+    }
+    if args.vulnerable {
+        return ctx.delegate("`--vulnerable` needs the Ruby `brew`'s OSV.dev scanner");
+    }
+    if args.fetch_head {
+        return ctx.delegate("`--fetch-HEAD` needs the Ruby formula DSL");
+    }
+    crate::update::auto_update_if_needed(&ctx.cfg, "outdated", &args.names);
+    let index = ctx.index()?;
+
+    // `NamedArgs#to_resolved_formulae_to_casks`: a formula wins over a cask of
+    // the same name.
+    let mut named_formulae = Vec::new();
+    let mut named_casks = Vec::new();
+    for name in &args.names {
+        if !args.cask {
+            match outdated_ops::resolve_named(&ctx.cfg, index, name) {
+                Ok(found) => {
+                    named_formulae.push(found);
+                    continue;
+                }
+                Err(e) if args.formula => return Err(e),
+                Err(_) => {}
+            }
+        }
+        let kind = if args.cask { Kind::Cask } else { Kind::Any };
+        match resolve::resolve(&ctx.cfg, index, name, kind)? {
+            resolve::Resolved::Cask(_) => named_casks.push(name.clone()),
+            resolve::Resolved::Formula(f) => named_formulae.push((f, false)),
+        }
+    }
+    let all = args.names.is_empty();
+    let formulae = if !all {
+        named_formulae.sort_by(|(a, _), (b, _)| a.name.cmp(&b.name));
+        named_formulae
+            .iter()
+            .filter_map(|(entry, head)| outdated_ops::check(&ctx.cfg, entry, *head, minimum))
+            .collect()
+    } else if args.cask {
+        vec![]
+    } else {
+        outdated_ops::outdated_formulae(&ctx.cfg, index)
+    };
+    let casks = if args.formula || (!all && named_casks.is_empty()) {
+        vec![]
+    } else if let Some(minimum) = minimum {
+        named_casks
+            .iter()
+            .map(|name| name.rsplit('/').next().unwrap_or(name))
+            .filter(|token| outdated_ops::cask_installed_below(&ctx.cfg, token, minimum))
+            .filter_map(|token| {
+                Some(outdated_ops::OutdatedCask {
+                    token: token.to_string(),
+                    installed_version: outdated_ops::installed_cask_version(&ctx.cfg, token)?,
+                    current_version: minimum.to_string(),
+                })
+            })
+            .collect()
+    } else {
+        outdated_casks(ctx, args, &named_casks)?
+    };
+
+    let verbose = (output::stdout_is_tty() || ctx.verbose) && !ctx.quiet;
+    if args.json.is_some() || verbose {
+        // `Formula#outdated_kegs` raises for a formula that still has its old
+        // name, once more than the name is asked for.
+        if let Some(error) = formulae.iter().find_map(|o| o.migration_error()) {
+            return Err(error);
+        }
+    }
+    if !all && !(formulae.is_empty() && casks.is_empty()) {
+        // `Homebrew.failed = args.named.present? && outdated.present?`.
+        output::set_failed();
+    }
+
+    if args.json.is_some() {
         let doc = json!({
             "formulae": formulae.iter().map(|o| json!({
                 "name": o.name,
                 "installed_versions": o.installed_versions,
-                "current_version": o.current_version,
+                "current_version": if o.head { "HEAD" } else { &o.current_version },
                 "pinned": o.pinned,
                 "pinned_version": o.pinned_version,
             })).collect::<Vec<_>>(),
@@ -1859,18 +1860,17 @@ pub fn outdated(ctx: &Ctx, args: &OutdatedArgs) -> Result<()> {
     }
 
     // `Outdated#verbose?`: version info on a TTY or with `-v`, never with `-q`.
-    let verbose = (output::stdout_is_tty() || ctx.verbose) && !ctx.quiet;
+    let pinned_at = |version: Option<&String>| {
+        version.map_or_else(String::new, |v| format!(" [pinned at {v}]"))
+    };
     for o in &formulae {
         if verbose {
-            let pinned = match &o.pinned_version {
-                Some(v) if o.pinned => format!(" [pinned at {v}]"),
-                _ => String::new(),
-            };
             println!(
-                "{} ({}) < {}{pinned}",
+                "{} ({}) < {}{}",
                 o.name,
                 o.installed_versions.join(", "),
-                o.current_version
+                o.current_version,
+                pinned_at(o.pinned_version.as_ref())
             );
         } else {
             println!("{}", o.name);
@@ -1879,19 +1879,46 @@ pub fn outdated(ctx: &Ctx, args: &OutdatedArgs) -> Result<()> {
     for o in &casks {
         if verbose {
             // `Cask#outdated_info`: `token (installed) != current [pinned at x]`.
-            let pinned = match crate::cask::pinned_version(&ctx.cfg, &o.token) {
-                Some(v) => format!(" [pinned at {v}]"),
-                None => String::new(),
-            };
             println!(
-                "{} ({}) != {}{pinned}",
-                o.token, o.installed_version, o.current_version
+                "{} ({}) {} {}{}",
+                o.token,
+                o.installed_version,
+                if minimum.is_some() { "<" } else { "!=" },
+                o.current_version,
+                pinned_at(crate::cask::pinned_version(&ctx.cfg, &o.token).as_ref())
             );
         } else {
             println!("{}", o.token);
         }
     }
     Ok(())
+}
+
+/// Outdated casks among `names`, or among everything installed.
+///
+/// `Cask#outdated_version` splits the greedy switches: a `version :latest` cask
+/// needs `--greedy-latest`, an `auto_updates` one `--greedy-auto-updates`, and
+/// `--greedy` or `HOMEBREW_UPGRADE_GREEDY` covers both, as does naming the cask
+/// in `HOMEBREW_UPGRADE_GREEDY_CASKS`.
+fn outdated_casks(
+    ctx: &Ctx,
+    args: &OutdatedArgs,
+    names: &[String],
+) -> Result<Vec<outdated_ops::OutdatedCask>> {
+    let index = ctx.index()?;
+    let greedy = args.greedy || crate::config::env_flag("HOMEBREW_UPGRADE_GREEDY");
+    let greedy_casks = std::env::var("HOMEBREW_UPGRADE_GREEDY_CASKS").unwrap_or_default();
+    let greedy_casks: Vec<&str> = greedy_casks.split_whitespace().collect();
+    let any = greedy || args.greedy_latest || args.greedy_auto_updates || !greedy_casks.is_empty();
+    let mut all = outdated_ops::outdated_casks(&ctx.cfg, index, Some(names), any)?;
+    all.retain(|o| match index.cask(&o.token) {
+        Some(cask) if outdated_ops::is_cask_disabled(&cask) => false,
+        _ if greedy || greedy_casks.contains(&o.token.as_str()) => true,
+        Some(cask) if cask.is_latest() => args.greedy_latest,
+        Some(cask) if cask.auto_updates => args.greedy_auto_updates,
+        _ => true,
+    });
+    Ok(all)
 }
 
 pub fn missing(ctx: &Ctx, args: &MissingArgs) -> Result<()> {

@@ -212,7 +212,7 @@ pub fn update(cfg: &Config, force: bool, quiet: bool, auto: bool) -> Result<Upda
         }
     }
 
-    report.outdated_formulae = crate::ops::outdated::outdated_formulae(cfg, &index, None)?
+    report.outdated_formulae = crate::ops::outdated::outdated_formulae(cfg, &index)
         .into_iter()
         .map(|o| o.name)
         .collect();
