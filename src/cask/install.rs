@@ -562,7 +562,7 @@ fn replace_installed(
     let dirs = &CaskDirs::resolve(cfg, &opts.explicit_dir_flags);
 
     let predecessor_specs = installed_specs(cfg, &predecessor_dirs, installed, Some(cask));
-    let predecessor_ctx = installed_context(installed);
+    let predecessor_ctx = installed_context(cfg, installed);
     let predecessor_opts = ArtifactOptions {
         force: true,
         ..opts.artifact_options()
@@ -1377,7 +1377,7 @@ pub fn installed_specs(
 }
 
 /// Artifact context for an already-installed cask.
-pub fn installed_context(installed: &InstalledCask) -> CaskContext {
+pub fn installed_context(cfg: &Config, installed: &InstalledCask) -> CaskContext {
     CaskContext {
         token: installed.token.clone(),
         name: installed.token.clone(),
@@ -1388,6 +1388,7 @@ pub fn installed_context(installed: &InstalledCask) -> CaskContext {
             .caskfile_path()
             .and_then(|p| metadata::caskfile_only_path(&p)),
         auto_updates: false,
+        temp: artifacts::temp_path(cfg, &installed.token),
     }
 }
 

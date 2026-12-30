@@ -170,6 +170,21 @@ pub fn receipt_uninstall_artifacts(path: &Path) -> Vec<Value> {
         .unwrap_or_default()
 }
 
+/// The `bundle_short_version` and `bundle_version` a receipt's `source`
+/// records; empty when the install recorded none.
+pub fn receipt_bundle_version(path: &Path) -> super::auto_updates::BundleVersion {
+    let source = std::fs::read_to_string(path)
+        .ok()
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        .and_then(|v| v.get("source").cloned())
+        .unwrap_or_default();
+    let read = |key: &str| source.get(key).and_then(Value::as_str).map(str::to_string);
+    super::auto_updates::BundleVersion {
+        short: read("bundle_short_version"),
+        long: read("bundle_version"),
+    }
+}
+
 /// Read the `artifacts` key of an installed caskfile, when it carries one.
 pub fn caskfile_artifacts(path: &Path) -> Option<Vec<Value>> {
     let text = std::fs::read_to_string(path).ok()?;

@@ -11,7 +11,9 @@
 //! ```
 
 pub mod artifacts;
+pub mod auto_updates;
 pub mod config;
+pub mod directives;
 pub mod download;
 pub mod install;
 pub mod macos;

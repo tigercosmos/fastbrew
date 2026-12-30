@@ -70,7 +70,7 @@ pub fn uninstall_installed_cask(
     opts: CaskUninstallOptions,
 ) -> Result<()> {
     let specs = install::installed_specs(cfg, dirs, installed, entry);
-    let ctx = install::installed_context(installed);
+    let ctx = install::installed_context(cfg, installed);
     let artifact_opts = ArtifactOptions {
         force: opts.force,
         dry_run: opts.dry_run,

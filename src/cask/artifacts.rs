@@ -10,6 +10,7 @@
 //! representation therefore drives an install from the API and an uninstall
 //! from an installed receipt.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -21,8 +22,13 @@ use crate::error::{Error, Result};
 use crate::model::{CaskEntry, sym};
 use crate::output;
 
+use super::auto_updates::BundleVersion;
 use super::config::CaskDirs;
+use super::directives::{self, ScriptArguments};
+use super::perms::{self, Sudo, Tool};
 use super::steps::{self, Phase, StepContext};
+
+pub use super::directives::{ORDERED_DIRECTIVES, ordered_directives, trash_paths};
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ArtifactOptions {
@@ -31,6 +37,47 @@ pub struct ArtifactOptions {
     pub verbose: bool,
     pub dry_run: bool,
     pub skip_binaries: bool,
+}
+
+/// How an install or uninstall phase relates to the other version of the cask
+/// in the same run. The default is a plain install or uninstall.
+#[derive(Debug, Default)]
+pub struct Transition {
+    pub upgrade: bool,
+    pub reinstall: bool,
+    /// `clear:`: an artifact that is already gone is not an error.
+    pub skip_missing: bool,
+    /// The moved artifacts of the other version, as `(kind, target)`: the
+    /// `successor:` of an uninstall, the `predecessor:` of an install.
+    pub counterpart: Option<Vec<(String, PathBuf)>>,
+    /// `quit: false`: leave running applications alone.
+    pub no_quit: bool,
+    /// `#bundle_ids_to_reopen`: what an upgrade quit.
+    pub reopen: RefCell<Vec<String>>,
+}
+
+impl Transition {
+    /// `Moved#matching_artifact?`.
+    fn matches(&self, kind: &str, target: &Path) -> bool {
+        self.counterpart
+            .iter()
+            .flatten()
+            .any(|(k, t)| k == kind && t == target)
+    }
+}
+
+/// `(kind, target)` of every moved artifact in `specs`.
+pub fn moved_targets(
+    cfg: &Config,
+    dirs: &CaskDirs,
+    ctx: &CaskContext,
+    specs: &[ArtifactSpec],
+) -> Vec<(String, PathBuf)> {
+    specs
+        .iter()
+        .filter(|s| MOVED_KINDS.contains(&s.kind.as_str()))
+        .filter_map(|s| Some((s.kind.clone(), artifact_target(cfg, dirs, ctx, s).ok()?)))
+        .collect()
 }
 
 /// One artifact stanza, normalised.
@@ -51,6 +98,56 @@ pub struct CaskContext {
     /// `url only_path:`: the subdirectory of the staged container holding the artifacts.
     pub only_path: Option<String>,
     pub auto_updates: bool,
+    /// `Cask#temp`: created by the first install step that runs, and removed
+    /// by the [`CaskTemp`] that handed it out.
+    pub temp: PathBuf,
+}
+
+/// `Cask#temp` and `#cleanup_temp`: a temporary directory the two versions of
+/// an upgrade share. Install steps park the user's files in it, so a run that
+/// fails keeps it.
+pub struct CaskTemp {
+    path: PathBuf,
+    completed: bool,
+}
+
+impl CaskTemp {
+    pub fn new(cfg: &Config, token: &str) -> CaskTemp {
+        CaskTemp {
+            path: temp_path(cfg, token),
+            completed: false,
+        }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn complete(&mut self) {
+        self.completed = true;
+    }
+}
+
+impl Drop for CaskTemp {
+    fn drop(&mut self) {
+        // An empty one has nothing worth keeping.
+        if std::fs::remove_dir(&self.path).is_ok() || !self.path.exists() {
+            return;
+        }
+        if self.completed {
+            let _ = std::fs::remove_dir_all(&self.path);
+        } else {
+            output::opoo(&format!(
+                "Temporary files retained at:\n{}",
+                self.path.display()
+            ));
+        }
+    }
+}
+
+pub(super) fn temp_path(cfg: &Config, token: &str) -> PathBuf {
+    cfg.temp
+        .join(format!("cask-{token}-{}", uuid::Uuid::new_v4().simple()))
 }
 
 impl CaskContext {
@@ -64,6 +161,7 @@ impl CaskContext {
             version,
             only_path: super::download::UrlKwargs::from_value(cask.url_kwargs.as_ref()).only_path,
             auto_updates: cask.auto_updates,
+            temp: temp_path(cfg, &cask.token),
         }
     }
 
@@ -109,6 +207,7 @@ pub const SYMLINKED_KINDS: &[&str] = &[
     "bash_completion",
     "zsh_completion",
     "fish_completion",
+    "pwsh_completion",
 ];
 
 /// Declarative install-step artifacts.
@@ -133,7 +232,7 @@ pub fn sort_index(kind: &str) -> u32 {
         k if MOVED_KINDS.contains(&k) => 7,
         "binary" | "command_wrapper" => 8,
         "manpage" => 9,
-        "bash_completion" | "fish_completion" | "zsh_completion" => 10,
+        "bash_completion" | "fish_completion" | "pwsh_completion" | "zsh_completion" => 10,
         "generate_completions_from_executable" => 11,
         "postflight_steps" => 12,
         "uninstall_postflight_steps" => 13,
@@ -331,7 +430,13 @@ fn artifact_source(ctx: &CaskContext, spec: &ArtifactSpec) -> Result<PathBuf> {
             english_name(&spec.kind)
         ))
     })?;
-    Ok(ctx.source_base().join(source))
+    let base = ctx.source_base();
+    // `CommandWrapper` links the script it writes, not a file of the download.
+    Ok(if spec.kind == "command_wrapper" {
+        base.join(".homebrew-command-wrappers").join(source)
+    } else {
+        base.join(source)
+    })
 }
 
 /// `Relocated#resolve_target` and the per-kind overrides of `manpage` and the
@@ -371,6 +476,7 @@ fn artifact_target(
         } else {
             format!("{}.fish", strip_extension(&target))
         })),
+        "pwsh_completion" => Ok(dirs.pwsh_completion.join(pwsh_name(&target))),
         _ => {
             let path = PathBuf::from(&target);
             if path.is_absolute() {
@@ -400,6 +506,15 @@ pub fn manpage_section(source: &str) -> Option<char> {
     matches!(section, '1'..='8' | 'n' | 'l').then_some(section)
 }
 
+/// `PwshCompletion#resolve_target`.
+fn pwsh_name(target: &str) -> String {
+    if target.starts_with('_') && target.ends_with(".ps1") {
+        target.to_string()
+    } else {
+        format!("_{}.ps1", strip_extension(target))
+    }
+}
+
 fn strip_extension(name: &str) -> String {
     match name.rfind('.') {
         Some(0) | None => name.to_string(),
@@ -408,7 +523,7 @@ fn strip_extension(name: &str) -> String {
 }
 
 /// `Relocated#printable_target`: `$HOME` shortened back to `~`.
-fn printable(cfg: &Config, path: &Path) -> String {
+pub(super) fn printable(cfg: &Config, path: &Path) -> String {
     let text = path.to_string_lossy().into_owned();
     let home = cfg.home.to_string_lossy();
     if text == home.as_ref() {
@@ -453,74 +568,125 @@ pub fn install_specs(
     ctx: &CaskContext,
     opts: ArtifactOptions,
 ) -> Result<()> {
+    install_specs_with(cfg, dirs, specs, ctx, opts, &Transition::default(), |_| {
+        Ok(())
+    })
+}
+
+/// `install_specs` as one version of a cask replaces another. `record` writes
+/// the install records: it gets the targets that were adopted rather than
+/// moved, and when it fails the artifacts are taken back out as well.
+pub fn install_specs_with(
+    cfg: &Config,
+    dirs: &CaskDirs,
+    specs: &[ArtifactSpec],
+    ctx: &CaskContext,
+    opts: ArtifactOptions,
+    transition: &Transition,
+    record: impl FnOnce(&[PathBuf]) -> Result<()>,
+) -> Result<()> {
     let mut installed: Vec<&ArtifactSpec> = Vec::new();
-    for spec in specs {
-        if skipped_by_options(spec, opts) {
-            continue;
-        }
-        if let Err(error) = install_one(cfg, dirs, spec, ctx, opts) {
-            for done in installed.iter().rev() {
-                let _ = uninstall_one(cfg, dirs, done, ctx, opts, false);
+    let mut adopted: Vec<PathBuf> = Vec::new();
+    let outcome = specs
+        .iter()
+        // `respond_to?(:install_phase)`: an `uninstall` stanza is not
+        // installed, so a failed install does not dispatch it either.
+        .filter(|spec| has_install_phase(&spec.kind) && !skipped_by_options(spec, opts))
+        .try_for_each(|spec| {
+            if install_one(cfg, dirs, spec, ctx, opts, transition)? {
+                // The artifact was here before this install and stays.
+                adopted.push(artifact_target(cfg, dirs, ctx, spec)?);
+            } else {
+                installed.push(spec);
             }
-            return Err(error);
+            Ok(())
+        })
+        .and_then(|()| record(&adopted));
+    if let Err(error) = outcome {
+        let revert = Transition {
+            skip_missing: true,
+            ..Transition::default()
+        };
+        for done in installed.iter().rev() {
+            if let Err(error) = uninstall_one(cfg, dirs, done, ctx, opts, &revert) {
+                output::opoo(&format!(
+                    "Reversing the artifacts of {} after a failed install also failed: {error}",
+                    ctx.token
+                ));
+            }
         }
-        installed.push(spec);
+        return Err(error);
     }
     Ok(())
 }
 
+/// Whether the artifact class responds to `install_phase`.
+fn has_install_phase(kind: &str) -> bool {
+    !matches!(
+        kind,
+        "uninstall"
+            | "zap"
+            | "uninstall_preflight_steps"
+            | "uninstall_postflight_steps"
+            | "stage_only"
+            | "preflight"
+            | "postflight"
+    )
+}
+
+/// Run one artifact's `install_phase`; true when an existing artifact was
+/// adopted instead of being moved into place.
 fn install_one(
     cfg: &Config,
     dirs: &CaskDirs,
     spec: &ArtifactSpec,
     ctx: &CaskContext,
     opts: ArtifactOptions,
-) -> Result<()> {
+    transition: &Transition,
+) -> Result<bool> {
     let kind = spec.kind.as_str();
     if MOVED_KINDS.contains(&kind) {
-        return move_artifact(cfg, dirs, spec, ctx, opts);
+        let adopted = move_artifact(cfg, dirs, spec, ctx, opts, transition)?;
+        after_move(cfg, dirs, spec, ctx)?;
+        return Ok(adopted);
     }
-    if kind == "command_wrapper" {
+    if kind == "command_wrapper" && !opts.dry_run {
         write_command_wrapper(spec, ctx)?;
-        return link_artifact(cfg, dirs, spec, ctx, opts);
     }
     if SYMLINKED_KINDS.contains(&kind) {
-        return link_artifact(cfg, dirs, spec, ctx, opts);
+        return link_artifact(cfg, dirs, spec, ctx, opts).map(|()| false);
     }
     match kind {
         "pkg" => run_pkg(spec, ctx, opts),
         "installer" => run_installer(cfg, spec, ctx, opts),
         "generated_script" => write_generated_script(spec, ctx),
-        "preflight_steps" | "postflight_steps" => run_steps(cfg, dirs, spec, ctx, Phase::Install),
+        "preflight_steps" | "postflight_steps" => {
+            run_steps(cfg, dirs, spec, ctx, Phase::Install, transition)
+        }
         "generate_completions_from_executable" => generate_completions(cfg, dirs, spec, ctx),
-        // `uninstall`, `zap` and the `uninstall_*_steps` have no install phase.
-        "uninstall"
-        | "zap"
-        | "uninstall_preflight_steps"
-        | "uninstall_postflight_steps"
-        | "stage_only"
-        | "preflight"
-        | "postflight" => Ok(()),
         other => Err(Error::user(format!(
             "Cask artifact '{other}' is not supported by fastbrew."
         ))),
     }
+    .map(|()| false)
 }
 
 // ------------------------------------------------------- moved (app, font, ..)
 
+/// `Moved#move`; true when the existing artifact was adopted.
 fn move_artifact(
     cfg: &Config,
     dirs: &CaskDirs,
     spec: &ArtifactSpec,
     ctx: &CaskContext,
     opts: ArtifactOptions,
-) -> Result<()> {
+    transition: &Transition,
+) -> Result<bool> {
     let name = english_name(&spec.kind);
     let source = artifact_source(ctx, spec)?;
     let target = artifact_target(cfg, dirs, ctx, spec)?;
 
-    if !source.exists() && !source.is_symlink() {
+    if !source.exists() {
         return Err(Error::user(format!(
             "It seems the {name} source '{}' is not there.",
             source.display()
@@ -528,7 +694,13 @@ fn move_artifact(
     }
 
     if path_occupied(&target) {
-        if opts.adopt {
+        if is_empty_dir(&target) && transition.matches(&spec.kind, &target) {
+            // The directory the predecessor left behind; it is filled again
+            // below unless a file takes its place.
+            if !source.is_dir() {
+                perms::remove(&target)?;
+            }
+        } else if opts.adopt {
             output::ohai(&format!(
                 "Adopting existing {name} at '{}'",
                 target.display()
@@ -539,18 +711,20 @@ fn move_artifact(
                 )));
             }
             super::unpack::remove_path(&source)?;
-            return post_move(&source, &target);
+            post_move(&source, &target)?;
+            return Ok(true);
+        } else {
+            let message = format!(
+                "It seems there is already {} {name} at '{}'",
+                english_article(&name),
+                target.display()
+            );
+            if !opts.force {
+                return Err(Error::user(format!("{message}.")));
+            }
+            output::opoo(&format!("{message}; overwriting."));
+            delete_target(cfg, &spec.kind, &target, transition)?;
         }
-        let message = format!(
-            "It seems there is already {} {name} at '{}'",
-            english_article(&name),
-            target.display()
-        );
-        if !opts.force {
-            return Err(Error::user(format!("{message}.")));
-        }
-        output::opoo(&format!("{message}; overwriting."));
-        delete_target(&target, &name)?;
     }
 
     output::ohai(&format!(
@@ -558,11 +732,64 @@ fn move_artifact(
         source.file_name().unwrap_or_default().to_string_lossy(),
         target.display()
     ));
-    if let Some(parent) = target.parent() {
-        std::fs::create_dir_all(parent)?;
+    let parent = target.parent().unwrap_or(Path::new("/"));
+    perms::mkpath(parent)?;
+    if target.is_dir() && perms::app_management_granted(&target)? {
+        fill_directory(&source, &target)?;
+    } else if perms::is_writable(parent) {
+        super::unpack::move_path(&source, &target)?;
+    } else {
+        copy_tool(false)
+            .args([&source, &target])
+            .sudo(Sudo::IfNeeded)
+            .run()?;
+        super::unpack::remove_path(&source)?;
     }
-    super::unpack::move_path(&source, &target)?;
-    post_move(&source, &target)
+    post_move(&source, &target)?;
+    Ok(false)
+}
+
+fn is_empty_dir(path: &Path) -> bool {
+    path.is_dir() && std::fs::read_dir(path).is_ok_and(|mut entries| entries.next().is_none())
+}
+
+/// Move the contents of `source` into the directory the predecessor left at
+/// `target`. Keeping that directory is what keeps the Dock position and the
+/// permissions macOS granted the app.
+fn fill_directory(source: &Path, target: &Path) -> Result<()> {
+    let children: Vec<PathBuf> = std::fs::read_dir(source)?
+        .flatten()
+        .map(|e| e.path())
+        .collect();
+    if perms::is_writable(target) {
+        for child in &children {
+            super::unpack::move_path(child, &target.join(child.file_name().unwrap_or_default()))?;
+        }
+    } else {
+        copy_tool(false)
+            .args(&children)
+            .args([target])
+            .sudo(Sudo::IfNeeded)
+            .run()?;
+    }
+    copy_xattrs(source, target);
+    super::unpack::remove_path(source)
+}
+
+/// `Quarantine.copy_xattrs`. An attribute the system reserves for itself
+/// (`com.apple.provenance`) cannot be written and is left as it is.
+fn copy_xattrs(source: &Path, target: &Path) {
+    for name in xattr::list(source).into_iter().flatten() {
+        if let Ok(Some(value)) = xattr::get(source, &name) {
+            let _ = xattr::set(target, &name, &value);
+        }
+    }
+}
+
+/// `/bin/cp -pR`, cloning when asked to.
+fn copy_tool(clone: bool) -> Tool {
+    let tool = Tool::new("/bin/cp");
+    if clone { tool.args(["-c"]) } else { tool }.args(["-pR"])
 }
 
 /// `Moved#post_move`: leave a symlink where the artifact was staged.
@@ -576,11 +803,84 @@ fn post_move(source: &Path, target: &Path) -> Result<()> {
     Ok(())
 }
 
+/// What the `install_phase` of an app, a Quick Look plugin, a Spotlight
+/// importer and a keyboard layout do after the move.
+fn after_move(cfg: &Config, dirs: &CaskDirs, spec: &ArtifactSpec, ctx: &CaskContext) -> Result<()> {
+    match spec.kind.as_str() {
+        "app" => fix_app_permissions(cfg, &artifact_target(cfg, dirs, ctx, spec)?),
+        "mdimporter" if directives::automation_allowed() => {
+            let target = artifact_target(cfg, dirs, ctx, spec)?;
+            Tool::new("/usr/bin/mdimport")
+                .args(["-r"])
+                .args([&target])
+                .run()
+                .map(drop)
+        }
+        kind => refresh_caches(kind),
+    }
+}
+
+/// `Qlplugin#reload_quicklook` and `KeyboardLayout#delete_keyboard_layout_cache`,
+/// which run after an install and after an uninstall.
+fn refresh_caches(kind: &str) -> Result<()> {
+    if !directives::automation_allowed() {
+        return Ok(());
+    }
+    match kind {
+        "qlplugin" => Tool::new("/usr/bin/qlmanage").args(["-r"]).run().map(drop),
+        "keyboard_layout" => Tool::new("/bin/rm")
+            .args([
+                "-f",
+                "--",
+                "/System/Library/Caches/com.apple.IntlDataCache.le*",
+            ])
+            .root()
+            .run()
+            .map(drop),
+        _ => Ok(()),
+    }
+}
+
+/// `App#install_phase`: nobody else may write to the app, and one in a system
+/// directory such as `/Applications` is readable by, and in the group of, the
+/// other administrators.
+fn fix_app_permissions(cfg: &Config, target: &Path) -> Result<()> {
+    let system_dir = in_system_dir(cfg, target);
+    Tool::new("/bin/chmod")
+        .args(["-R", if system_dir { "a+rX,go-w" } else { "go-w" }])
+        .args([target])
+        .sudo(Sudo::IfNeeded)
+        .run()?;
+    let chgrp = Tool::new("/usr/bin/chgrp")
+        .args(["-hR", &super::expected_group()])
+        .args([target]);
+    if system_dir {
+        chgrp.sudo(Sudo::IfNeeded).run()?;
+    } else {
+        // Best effort: a personal app directory may be on any file system.
+        let _ = chgrp.quiet().output();
+    }
+    Ok(())
+}
+
+/// Whether `target` is in a directory that belongs to macOS, looking no
+/// further up than the home directory.
+fn in_system_dir(cfg: &Config, target: &Path) -> bool {
+    target
+        .ancestors()
+        .take_while(|p| *p != cfg.home && (*p != Path::new("/") || Some(*p) == target.parent()))
+        .any(super::macos::system_dir)
+}
+
 /// `Relocated#add_altname_metadata`: make the artifact searchable under the
 /// name it had inside the container.
 fn add_altname_metadata(file: &Path, source: &Path) {
-    const ALT_NAME_ATTRIBUTE: &str = "com.apple.metadata:kMDItemAlternateNames";
     let altname = source.file_name().unwrap_or_default().to_string_lossy();
+    add_altname(file, &altname);
+}
+
+fn add_altname(file: &Path, altname: &str) {
+    const ALT_NAME_ATTRIBUTE: &str = "com.apple.metadata:kMDItemAlternateNames";
     let basename = file.file_name().unwrap_or_default().to_string_lossy();
     if altname.eq_ignore_ascii_case(basename.as_ref()) {
         return;
@@ -606,34 +906,24 @@ fn add_altname_metadata(file: &Path, source: &Path) {
 /// `--adopt`: compare `CFBundleShortVersionString`/`CFBundleVersion`, falling
 /// back to a recursive diff.
 fn same_bundle(source: &Path, target: &Path) -> Result<bool> {
-    let source_plist = source.join("Contents/Info.plist");
-    let target_plist = target.join("Contents/Info.plist");
-    if source_plist.is_file() && target_plist.is_file() {
-        let source_version = bundle_version(&source_plist);
-        let target_version = bundle_version(&target_plist);
-        if let (Some(a), Some(b)) = (source_version, target_version) {
-            if a.0 != b.0 {
+    let versions = BundleVersion::of_app(source).zip(BundleVersion::of_app(target));
+    if let Some((ours, theirs)) = versions {
+        for (kind, ours, theirs) in [
+            ("short version", ours.short, theirs.short),
+            ("version", ours.long, theirs.long),
+        ] {
+            if ours != theirs {
                 output::onoe(&format!(
-                    "The bundle short version of {} is {} but is {} for {}!",
+                    "The bundle {kind} of {} is {} but is {} for {}!",
                     source.display(),
-                    a.0.unwrap_or_default(),
-                    b.0.unwrap_or_default(),
+                    ours.unwrap_or_default(),
+                    theirs.unwrap_or_default(),
                     target.display()
                 ));
                 return Ok(false);
             }
-            if a.1 != b.1 {
-                output::onoe(&format!(
-                    "The bundle version of {} is {} but is {} for {}!",
-                    source.display(),
-                    a.1.unwrap_or_default(),
-                    b.1.unwrap_or_default(),
-                    target.display()
-                ));
-                return Ok(false);
-            }
-            return Ok(true);
         }
+        return Ok(true);
     }
     let status = Command::new("/usr/bin/diff")
         .arg("--recursive")
@@ -646,49 +936,26 @@ fn same_bundle(source: &Path, target: &Path) -> Result<bool> {
     Ok(status.success())
 }
 
-/// `(CFBundleShortVersionString, CFBundleVersion)`.
-fn bundle_version(plist_path: &Path) -> Option<(Option<String>, Option<String>)> {
-    let value = plist::Value::from_file(plist_path).ok()?;
-    let dict = value.as_dictionary()?;
-    let read = |key: &str| {
-        dict.get(key)
-            .and_then(plist::Value::as_string)
-            .map(str::to_string)
-    };
-    Some((read("CFBundleShortVersionString"), read("CFBundleVersion")))
-}
-
 /// `Moved#move_back`: restore the artifact into the staged directory, then
-/// delete the target.
+/// delete the target. The copy is complete before anything is deleted, and a
+/// deletion that fails halfway is filled up again from it.
 fn move_back(
     cfg: &Config,
     dirs: &CaskDirs,
     spec: &ArtifactSpec,
     ctx: &CaskContext,
     opts: ArtifactOptions,
-    skip: bool,
+    transition: &Transition,
 ) -> Result<()> {
     let name = english_name(&spec.kind);
     let source = artifact_source(ctx, spec)?;
     let target = artifact_target(cfg, dirs, ctx, spec)?;
+    let parent = source.parent().unwrap_or(Path::new("/")).to_path_buf();
 
-    if opts.dry_run {
-        if path_occupied(&target) {
-            output::ohai(&format!("Would remove {name} '{}'", target.display()));
-        }
-        return Ok(());
-    }
+    // The symlink the install left in the staged directory.
+    let linked = std::fs::read_link(&source).is_ok_and(|link| parent.join(link) == target);
 
-    // The install left a symlink behind; remove it before restoring.
-    if source.is_symlink()
-        && std::fs::read_link(&source)
-            .map(|t| source.parent().unwrap_or(Path::new("/")).join(&t) == target || t == target)
-            .unwrap_or(false)
-    {
-        let _ = std::fs::remove_file(&source);
-    }
-
-    if path_occupied(&source) {
+    if !linked && path_occupied(&source) {
         let message = format!(
             "It seems there is already {} {name} at '{}'",
             english_article(&name),
@@ -698,11 +965,14 @@ fn move_back(
             return Err(Error::user(format!("{message}.")));
         }
         output::opoo(&format!("{message}; overwriting."));
-        super::unpack::remove_path(&source)?;
+        delete_target(cfg, &spec.kind, &source, transition)?;
     }
 
-    if !target.exists() && !target.is_symlink() {
-        if skip || opts.force {
+    if !target.exists() {
+        if linked {
+            std::fs::remove_file(&source)?;
+        }
+        if transition.skip_missing || opts.force {
             return Ok(());
         }
         return Err(Error::user(format!(
@@ -716,22 +986,123 @@ fn move_back(
         target.file_name().unwrap_or_default().to_string_lossy(),
         source.display()
     ));
-    if let Some(parent) = source.parent() {
-        std::fs::create_dir_all(parent)?;
+    std::fs::create_dir_all(&parent)?;
+    // `Dir.mktmpdir`: removed by hand, because the directory itself becomes
+    // the restored artifact.
+    let backup_dir = tempfile::Builder::new()
+        .prefix(".homebrew-backup-")
+        .tempdir_in(&parent)?
+        .keep();
+    let is_dir = target.is_dir() && !target.is_symlink();
+    let backup = if is_dir {
+        backup_dir.clone()
+    } else {
+        backup_dir.join(target.file_name().unwrap_or_default())
+    };
+    let clone = clones(&target, &parent);
+    let copy = |tool: Tool, from: &Path, to: &Path| {
+        // `dir/.` copies the contents into the directory that is there.
+        let from = if is_dir {
+            from.join(".")
+        } else {
+            from.to_path_buf()
+        };
+        tool.args([from.as_path(), to])
+            .sudo(Sudo::IfNeeded)
+            .run()
+            .map(drop)
+    };
+
+    let mut copied = false;
+    let outcome = (|| -> Result<()> {
+        copy(copy_tool(clone), &target, &backup)?;
+        copied = true;
+        delete_target(cfg, &spec.kind, &target, transition)?;
+        if linked {
+            std::fs::remove_file(&source)?;
+        }
+        std::fs::rename(&backup, &source)?;
+        Ok(())
+    })();
+    let Err(error) = outcome else {
+        if backup != backup_dir {
+            let _ = std::fs::remove_dir(&backup_dir);
+        }
+        return Ok(());
+    };
+    let rollback = (|| -> Result<()> {
+        if copied && !target.is_symlink() {
+            if is_dir {
+                std::fs::create_dir_all(&target)?;
+            }
+            copy(copy_tool(clone).args(["-n"]), &backup, &target)?;
+        }
+        if linked && !path_occupied(&source) {
+            std::os::unix::fs::symlink(&target, &source)?;
+        }
+        perms::remove(&backup_dir)
+    })();
+    if let Err(rollback) = rollback {
+        output::opoo(&format!(
+            "Could not roll back the backup at '{}': {rollback}",
+            backup.display()
+        ));
     }
-    super::unpack::copy_path(&target, &source)?;
-    delete_target(&target, &name)
+    Err(error)
 }
 
-fn delete_target(target: &Path, name: &str) -> Result<()> {
-    output::ohai(&format!("Removing {name} '{}'", target.display()));
-    if undeletable(target) {
-        return Err(Error::user(format!("Cannot remove undeletable {name}.")));
+/// `backup_copy_args`: clone on Sonoma and later when both ends are on one
+/// file system.
+fn clones(target: &Path, destination: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let device = |p: &Path| std::fs::metadata(p).map(|m| m.dev()).ok();
+    crate::platform::Host::detect()
+        .macos
+        .is_some_and(|v| v.major >= 14)
+        && device(target).is_some()
+        && device(target) == device(destination)
+}
+
+/// `Moved#delete`. When the other version of the cask puts the same artifact
+/// at the same place, only the contents go: the directory is reused.
+fn delete_target(cfg: &Config, kind: &str, target: &Path, transition: &Transition) -> Result<()> {
+    output::ohai(&format!(
+        "Removing {} '{}'",
+        english_name(kind),
+        target.display()
+    ));
+    if super::macos::undeletable(cfg, target) {
+        return Err(Error::user(format!(
+            "Cannot remove {}: it is a standard macOS path or its parent directory is not writable.",
+            target.display()
+        )));
     }
-    if !path_occupied(target) {
+    let removed = (|| -> Result<()> {
+        if target.is_dir()
+            && transition.matches(kind, target)
+            && perms::app_management_granted(target)?
+        {
+            for child in std::fs::read_dir(target)?.flatten() {
+                perms::remove(&child.path())?;
+            }
+            return Ok(());
+        }
+        perms::remove(target)
+    })();
+    let Err(error) = removed else {
         return Ok(());
+    };
+    let text = error.to_string();
+    let ventura = crate::platform::Host::detect()
+        .macos
+        .is_some_and(|v| v.major >= 13);
+    if kind == "app"
+        && ventura
+        && (text.contains("Operation not permitted") || text.contains("Permission denied"))
+    {
+        perms::check_app_management(target, "remove")?;
     }
-    super::unpack::remove_path(target)
+    Err(error)
 }
 
 /// `Utils.path_occupied?`.
@@ -739,18 +1110,9 @@ fn path_occupied(path: &Path) -> bool {
     path.exists() || path.is_symlink()
 }
 
-/// `Moved#undeletable?`: the parent directory is not writable.
-fn undeletable(target: &Path) -> bool {
-    let parent = target.parent().unwrap_or(Path::new("/"));
-    let Ok(c) = std::ffi::CString::new(parent.as_os_str().as_encoded_bytes()) else {
-        return true;
-    };
-    // SAFETY: `c` is a valid NUL-terminated path.
-    unsafe { libc::access(c.as_ptr(), libc::W_OK) != 0 }
-}
-
 // ------------------------------------------------- symlinked (binary, manpage, ..)
 
+/// `Symlinked#link`.
 fn link_artifact(
     cfg: &Config,
     dirs: &CaskDirs,
@@ -762,58 +1124,44 @@ fn link_artifact(
     let source = artifact_source(ctx, spec)?;
     let target = artifact_target(cfg, dirs, ctx, spec)?;
 
-    if !opts.dry_run && !path_occupied(&source) {
+    if !opts.dry_run && !source.exists() {
         return Err(Error::user(format!(
             "It seems the symlink source '{}' is not there.",
             source.display()
         )));
     }
 
-    if path_occupied(&target) {
-        let links_to_source = target.is_symlink()
-            && (std::fs::read_link(&target)
-                .map(|t| t == source)
-                .unwrap_or(false)
-                || std::fs::canonicalize(&target).ok() == std::fs::canonicalize(&source).ok());
-        let owned_by_caskroom = target
-            .canonicalize()
-            .map(|p| p.starts_with(&ctx.caskroom_path))
-            .unwrap_or(false);
-        if links_to_source {
-            output::ohai(&format!(
-                "{name} '{}' is already linked to '{}'",
-                source.file_name().unwrap_or_default().to_string_lossy(),
-                target.display()
-            ));
+    // `Symlinked#link_action`. A link that leads nowhere is replaced.
+    if target.exists() {
+        let ours = target_links_to_source(&target, &source);
+        let message = format!(
+            "It seems there is already {} {name} at '{}'",
+            english_article(&name),
+            target.display()
+        );
+        if (opts.force || opts.adopt)
+            && target.is_symlink()
+            && (ours || target_links_into_caskroom(&target, ctx))
+        {
+            if !opts.dry_run {
+                output::opoo(&format!("{message}; overwriting."));
+                perms::remove(&target)?;
+            }
+        } else if ours {
+            if !opts.dry_run {
+                output::ohai(&format!(
+                    "{name} '{}' is already linked to '{}'",
+                    source.file_name().unwrap_or_default().to_string_lossy(),
+                    target.display()
+                ));
+            }
             return finish_link(spec, &source, opts);
-        }
-        if (opts.force || opts.adopt) && target.is_symlink() && owned_by_caskroom {
-            output::opoo(&format!(
-                "It seems there is already {} {name} at '{}'; overwriting.",
-                english_article(&name),
-                target.display()
-            ));
-            super::unpack::remove_path(&target)?;
         } else if let Some(formula) = conflicting_formula(cfg, &target) {
-            output::opoo(&format!(
-                "It seems there is already {} {name} at '{}' from formula {formula}; skipping link.",
-                english_article(&name),
-                target.display()
-            ));
-            return Ok(());
-        } else if opts.force {
-            output::opoo(&format!(
-                "It seems there is already {} {name} at '{}'; overwriting.",
-                english_article(&name),
-                target.display()
-            ));
-            super::unpack::remove_path(&target)?;
+            output::opoo(&format!("{message} from formula {formula}; skipping link."));
+            return finish_link(spec, &source, opts);
         } else {
-            return Err(Error::user(format!(
-                "It seems there is already {} {name} at '{}'.",
-                english_article(&name),
-                target.display()
-            )));
+            // Not even `--force` deletes a file this cask does not own.
+            return Err(Error::user(format!("{message}.")));
         }
     }
 
@@ -827,11 +1175,16 @@ fn link_artifact(
         source.file_name().unwrap_or_default().to_string_lossy(),
         target.display()
     ));
-    if let Some(parent) = target.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let _ = std::fs::remove_file(&target);
-    std::os::unix::fs::symlink(&source, &target)?;
+    perms::mkpath(target.parent().unwrap_or(Path::new("/")))?;
+    Tool::new("/bin/ln")
+        .args(["-h", "-f", "-s", "--"])
+        .args([&source, &target])
+        .sudo(Sudo::IfNeeded)
+        .run()?;
+    add_altname(
+        &source,
+        &target.file_name().unwrap_or_default().to_string_lossy(),
+    );
     finish_link(spec, &source, opts)
 }
 
@@ -888,7 +1241,7 @@ pub fn installed_symlinks(cfg: &Config) -> HashMap<PathBuf, String> {
     let mut links = HashMap::new();
     for installed in super::installed_casks(cfg) {
         let dirs = CaskDirs::read_or_resolve(cfg, &installed.config_path(), &[]);
-        let ctx = super::install::installed_context(&installed);
+        let ctx = super::install::installed_context(cfg, &installed);
         for spec in super::install::installed_specs(cfg, &dirs, &installed, None) {
             if !SYMLINKED_KINDS.contains(&spec.kind.as_str()) {
                 continue;
@@ -936,14 +1289,13 @@ fn unlink_artifact(
     if !target_links_to_source(&target, &source) && !target_links_into_caskroom(&target, ctx) {
         return Ok(());
     }
-    let name = english_name(&spec.kind);
     if opts.dry_run {
-        output::ohai(&format!("Would unlink {name} '{}'", target.display()));
+        println!("{}", target.display());
         return Ok(());
     }
+    let name = english_name(&spec.kind);
     output::ohai(&format!("Unlinking {name} '{}'", target.display()));
-    let _ = std::fs::remove_file(&target);
-    Ok(())
+    perms::remove(&target)
 }
 
 /// `CommandWrapper#install_phase`: write the wrapper script that gets linked.
@@ -957,89 +1309,96 @@ fn write_command_wrapper(spec: &ArtifactSpec, ctx: &CaskContext) -> Result<()> {
         .cloned()
         .unwrap_or_default();
     let name = arg_str(spec, 0).unwrap_or_default();
-    let source = ctx
-        .staged_path
-        .join(".homebrew-command-wrappers")
-        .join(name);
+    if name.is_empty() || name.contains('/') || matches!(name, "." | "..") {
+        return Err(Error::user(format!(
+            "Cask '{}' definition is invalid: 'command_wrapper' requires a command name without path components",
+            ctx.token
+        )));
+    }
+    let source = artifact_source(ctx, spec)?;
     std::fs::create_dir_all(source.parent().unwrap_or(Path::new("/")))?;
+    let _ = std::fs::remove_file(&source);
 
-    let script = if let Some(content) = options.get("content").and_then(Value::as_str) {
-        content.to_string()
-    } else {
-        let executable = options
-            .get("executable")
-            .and_then(Value::as_str)
-            .ok_or_else(|| {
-                Error::user("'command_wrapper' requires content or executable".to_string())
-            })?;
-        let args: Vec<String> = options
-            .get("args")
-            .and_then(Value::as_array)
-            .map(|a| {
-                a.iter()
-                    .filter_map(Value::as_str)
-                    .map(shell_escape)
-                    .collect()
-            })
-            .unwrap_or_default();
-        let env: Vec<String> = options
-            .get("env")
-            .and_then(Value::as_object)
-            .map(|m| {
-                m.iter()
-                    .map(|(k, v)| {
-                        format!(
-                            "export {k}={}\n",
-                            shell_escape(v.as_str().unwrap_or_default())
-                        )
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        format!(
-            "#!/bin/bash\n{}exec {} {} \"$@\"\n",
-            env.concat(),
-            shell_escape(executable),
-            args.join(" ")
-        )
-    };
-    std::fs::write(&source, script)?;
-    std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o755))?;
+    if let Some(content) = options.get("content").and_then(Value::as_str) {
+        // `Binary#link` makes it executable.
+        std::fs::write(&source, content)?;
+        return Ok(());
+    }
+    let executable = options
+        .get("executable")
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            Error::user("'command_wrapper' requires content or executable".to_string())
+        })?;
+    std::fs::write(&source, env_script(executable, &options))?;
+    std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o555))?;
     Ok(())
 }
 
-fn shell_escape(value: &str) -> String {
-    if !value.is_empty()
-        && value
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || "-_./:=@".contains(c))
-    {
-        return value.to_string();
-    }
-    format!("'{}'", value.replace('\'', r"'\''"))
+/// `Pathname#write_env_script`.
+fn env_script(executable: &str, options: &Map<String, Value>) -> String {
+    let text = |v: &Value| match v {
+        Value::String(s) => s.clone(),
+        other => other.to_string(),
+    };
+    let args: Vec<String> = match options.get("args") {
+        Some(Value::Array(items)) => items.iter().map(text).collect(),
+        Some(Value::Null) | None => vec![],
+        Some(other) => vec![text(other)],
+    };
+    let args: Vec<String> = args.iter().map(|a| perms::shell_escape(a)).collect();
+    let env: String = options
+        .get("env")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+        .map(|(key, value)| format!("{key}=\"{}\" ", text(value)))
+        .collect();
+    format!(
+        "#!/bin/bash\n{env}exec \"{executable}\" {} \"$@\"\n",
+        args.join(" ")
+    )
 }
 
 /// `GeneratedScript#install_phase`.
 fn write_generated_script(spec: &ArtifactSpec, ctx: &CaskContext) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    let path = arg_str(spec, 0)
-        .ok_or_else(|| Error::user("'generated_script' requires a path".to_string()))?;
+    use std::io::Write;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let invalid = |reason: &str| {
+        Error::user(format!(
+            "Cask '{}' definition is invalid: 'generated_script' {reason}",
+            ctx.token
+        ))
+    };
+    let path = arg_str(spec, 0).ok_or_else(|| invalid("requires a path"))?;
     let content = spec
         .args
         .iter()
         .filter_map(Value::as_object)
         .find_map(|m| m.get("content"))
         .and_then(Value::as_str)
-        .ok_or_else(|| Error::user("'generated_script' requires content".to_string()))?;
+        .ok_or_else(|| invalid("requires content"))?;
+    if path.starts_with('/') || path.split('/').any(|part| part == "..") {
+        return Err(invalid("requires a path within the staged cask"));
+    }
     let target = ctx.staged_path.join(path);
-    if !target.starts_with(&ctx.staged_path) {
-        return Err(Error::user(
-            "'generated_script' requires a path within the staged cask".to_string(),
-        ));
+    // A symlink in the download could lead the script out of the Caskroom.
+    if target
+        .ancestors()
+        .take_while(|p| *p != ctx.staged_path)
+        .any(Path::is_symlink)
+    {
+        return Err(invalid("path contains a symlink"));
     }
     std::fs::create_dir_all(target.parent().unwrap_or(Path::new("/")))?;
-    std::fs::write(&target, content)?;
-    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755))?;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&target)?;
+    file.write_all(content.as_bytes())?;
+    file.set_permissions(std::fs::Permissions::from_mode(0o755))?;
     Ok(())
 }
 
@@ -1119,8 +1478,24 @@ fn run_pkg(spec: &ArtifactSpec, ctx: &CaskContext, opts: ArtifactOptions) -> Res
         ctx.token
     ));
     if !path.exists() {
+        let found: Vec<String> = walkdir::WalkDir::new(&ctx.staged_path)
+            .sort_by_file_name()
+            .into_iter()
+            .flatten()
+            .filter(|e| e.path().extension().is_some_and(|x| x == "pkg"))
+            .filter_map(|e| Some(e.path().strip_prefix(&ctx.staged_path).ok()?.to_path_buf()))
+            .map(|p| format!("'{}'", p.display()))
+            .collect();
+        let instead = if found.is_empty() {
+            String::new()
+        } else {
+            format!(
+                ", found {} instead",
+                crate::resolve::to_sentence(&found, "and")
+            )
+        };
         return Err(Error::user(format!(
-            "Could not find PKG source file '{relative}'."
+            "Could not find PKG source file '{relative}'{instead}."
         )));
     }
 
@@ -1146,7 +1521,16 @@ fn run_pkg(spec: &ArtifactSpec, ctx: &CaskContext, opts: ArtifactOptions) -> Res
         println!("sudo {program} {}", args.join(" "));
         return Ok(());
     }
-    steps::run_tool(&program, &args, &[], true)
+    let user = perms::current_user();
+    Tool::new(program)
+        .args(args)
+        .env("LOGNAME", &user)
+        .env("USER", &user)
+        .env("USERNAME", &user)
+        .root()
+        .show_stdout()
+        .run()
+        .map(drop)
 }
 
 // ---------------------------------------------------------- installer
@@ -1169,7 +1553,7 @@ fn run_installer(
         println!(
             "Cask {} only provides a manual installer. To run it and complete the installation:\n  open {}",
             ctx.token,
-            shell_escape(&ctx.staged_path.join(manual).to_string_lossy())
+            perms::shell_escape(&ctx.staged_path.join(manual).to_string_lossy())
         );
         return Ok(());
     }
@@ -1177,35 +1561,17 @@ fn run_installer(
     let script = args
         .get("script")
         .ok_or_else(|| Error::user("'installer' stanza requires an argument.".to_string()))?;
-    let (executable, script_args, sudo) = match script {
-        Value::String(s) => (s.clone(), vec![], false),
-        Value::Object(map) => (
-            map.get("executable")
-                .and_then(Value::as_str)
-                .ok_or_else(|| Error::user("installer missing executable".to_string()))?
-                .to_string(),
-            map.get("args")
-                .and_then(Value::as_array)
-                .map(|a| {
-                    a.iter()
-                        .filter_map(Value::as_str)
-                        .map(str::to_string)
-                        .collect()
-                })
-                .unwrap_or_default(),
-            map.get("sudo") == Some(&Value::Bool(true)),
-        ),
-        _ => return Err(Error::user("invalid 'installer' stanza".to_string())),
-    };
+    let script = ScriptArguments::read(script)
+        .ok_or_else(|| Error::user("installer missing executable".to_string()))?;
 
-    output::ohai(&format!("Running installer script '{executable}'"));
-    let path = staged_path_join_executable(ctx, &executable);
+    output::ohai(&format!("Running installer script '{}'", script.executable));
+    let path = staged_path_join_executable(cfg, ctx, &script.executable);
     if opts.dry_run {
         println!(
             "{}{} {}",
-            if sudo { "sudo " } else { "" },
+            if script.sudo { "sudo " } else { "" },
             path.display(),
-            script_args.join(" ")
+            script.args.join(" ")
         );
         return Ok(());
     }
@@ -1215,29 +1581,22 @@ fn run_installer(
         cfg.prefix.join("sbin").display(),
         std::env::var("PATH").unwrap_or_default()
     );
-    let mut command = if sudo {
-        let mut c = Command::new("/usr/bin/sudo");
-        c.arg("-E").arg("--").arg(&path);
-        c
+    let tool = script.tool(&path).env("PATH", &path_env);
+    if script.must_succeed {
+        tool.run().map(drop)
     } else {
-        Command::new(&path)
-    };
-    command.args(&script_args).env("PATH", path_env);
-    let status = command.status()?;
-    if !status.success() {
-        return Err(Error::user(format!(
-            "Failure while executing; `{}` exited with {}.",
-            path.display(),
-            status.code().unwrap_or(-1)
-        )));
+        tool.output().map(drop)
     }
-    Ok(())
 }
 
 /// `AbstractArtifact#staged_path_join_executable`.
-fn staged_path_join_executable(ctx: &CaskContext, path: &str) -> PathBuf {
+pub(super) fn staged_path_join_executable(cfg: &Config, ctx: &CaskContext, path: &str) -> PathBuf {
     use std::os::unix::fs::PermissionsExt;
-    let candidate = PathBuf::from(path);
+    let candidate = if path.starts_with('~') {
+        super::config::expand_path(cfg, path)
+    } else {
+        PathBuf::from(path)
+    };
     let absolute = if candidate.is_absolute() {
         candidate.clone()
     } else {
@@ -1264,7 +1623,7 @@ fn step_context<'a>(
     cfg: &'a Config,
     dirs: &'a CaskDirs,
     ctx: &CaskContext,
-    verbose: bool,
+    transition: &Transition,
 ) -> StepContext<'a> {
     StepContext {
         cfg,
@@ -1275,7 +1634,8 @@ fn step_context<'a>(
         arch: crate::platform::Host::detect().arch.as_str().to_string(),
         staged_path: ctx.staged_path.clone(),
         caskroom_path: ctx.caskroom_path.clone(),
-        verbose,
+        temp: ctx.temp.clone(),
+        replaced: transition.upgrade || transition.counterpart.is_some(),
     }
 }
 
@@ -1285,10 +1645,74 @@ fn run_steps(
     spec: &ArtifactSpec,
     ctx: &CaskContext,
     phase: Phase,
+    transition: &Transition,
 ) -> Result<()> {
     let steps = steps::steps_from_args(&spec.args);
-    let step_ctx = step_context(cfg, dirs, ctx, false);
+    let step_ctx = step_context(cfg, dirs, ctx, transition);
     steps::run(&step_ctx, &steps, phase)
+}
+
+/// The arguments of `generate_completions_from_executable`.
+struct GeneratedCompletions {
+    commands: Vec<String>,
+    /// `#resolved_base_name`.
+    base_name: String,
+    format: Option<String>,
+    shells: Vec<String>,
+}
+
+impl GeneratedCompletions {
+    fn read(spec: &ArtifactSpec, ctx: &CaskContext) -> Result<GeneratedCompletions> {
+        let commands: Vec<String> = spec
+            .args
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_string)
+            .collect();
+        let Some(first) = commands.first() else {
+            return Err(Error::user(format!(
+                "'generate_completions_from_executable' requires at least one command in {}",
+                ctx.token
+            )));
+        };
+        let options = spec.args.iter().find_map(Value::as_object);
+        let text = |key: &str| options.and_then(|o| o.get(key)).and_then(Value::as_str);
+        let base_name = text("base_name")
+            .map(str::to_string)
+            .or_else(|| {
+                Path::new(first)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+            })
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| ctx.token.clone());
+        let format = text("shell_parameter_format").map(|s| sym(s).to_string());
+        let shells = options
+            .and_then(|o| o.get("shells"))
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .map(|s| sym(s).to_string())
+                    .collect()
+            })
+            .unwrap_or_else(|| default_completion_shells(format.as_deref()));
+        Ok(GeneratedCompletions {
+            commands,
+            base_name,
+            format,
+            shells,
+        })
+    }
+}
+
+/// `Utils::ShellCompletion.default_completion_shells`.
+fn default_completion_shells(format: Option<&str>) -> Vec<String> {
+    let mut shells = vec!["bash".to_string(), "zsh".to_string(), "fish".to_string()];
+    if matches!(format, Some("cobra" | "typer")) {
+        shells.push("pwsh".to_string());
+    }
+    shells
 }
 
 /// `generate_completions_from_executable`: run the executable once per shell
@@ -1299,103 +1723,103 @@ fn generate_completions(
     spec: &ArtifactSpec,
     ctx: &CaskContext,
 ) -> Result<()> {
-    let commands: Vec<String> = spec
-        .args
-        .iter()
-        .filter_map(Value::as_str)
-        .map(str::to_string)
-        .collect();
-    let Some(first) = commands.first() else {
-        return Err(Error::user(format!(
-            "'generate_completions_from_executable' requires at least one command in {}",
-            ctx.token
-        )));
-    };
-    let options = spec
-        .args
-        .iter()
-        .filter_map(Value::as_object)
-        .next()
-        .cloned()
-        .unwrap_or_default();
-    let shells: Vec<String> = options
-        .get("shells")
-        .and_then(Value::as_array)
-        .map(|a| {
-            a.iter()
-                .filter_map(Value::as_str)
-                .map(|s| sym(s).to_string())
-                .collect()
-        })
-        .unwrap_or_else(|| vec!["bash".into(), "zsh".into(), "fish".into()]);
-    let executable = staged_path_join_executable(ctx, first);
-    let base_name = options
-        .get("base_name")
-        .and_then(Value::as_str)
-        .map(str::to_string)
-        .unwrap_or_else(|| {
-            executable
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .filter(|n| !n.is_empty())
-                .unwrap_or_else(|| ctx.token.clone())
-        });
-    let format = options
-        .get("shell_parameter_format")
-        .and_then(Value::as_str)
-        .map(|s| sym(s).to_string());
-
-    for shell in shells {
-        let Some(output_path) = completion_path(cfg, dirs, &shell, &base_name) else {
-            continue;
+    let completions = GeneratedCompletions::read(spec, ctx)?;
+    let executable = staged_path_join_executable(cfg, ctx, &completions.commands[0]);
+    for shell in &completions.shells {
+        let Some(output_path) = completion_path(dirs, shell, &completions.base_name) else {
+            return Err(Error::user(format!(
+                "'generate_completions_from_executable' does not support shell(s): {shell}"
+            )));
         };
-        let parameter = shell_parameter(format.as_deref(), &shell);
-        let mut command = Command::new(&executable);
-        command.args(&commands[1..]);
-        if let Some(parameter) = parameter {
-            command.arg(parameter);
-        }
-        command.env("SHELL", &shell);
-        let result = command.output();
-        match result {
-            Ok(out) if out.status.success() => {
-                if let Some(parent) = output_path.parent() {
-                    std::fs::create_dir_all(parent)?;
-                }
-                std::fs::write(&output_path, out.stdout)?;
+        let (parameters, env) = shell_parameter(
+            completions.format.as_deref(),
+            shell,
+            &executable.to_string_lossy(),
+        );
+        let written = (|| -> Result<()> {
+            let out = Command::new(&executable)
+                .args(&completions.commands[1..])
+                .args(parameters)
+                .env("SHELL", shell)
+                .envs(env)
+                .stdin(Stdio::null())
+                .output()?;
+            if !out.status.success() {
+                return Err(Error::user(format!(
+                    "Failure while executing; `{}` exited with {}.",
+                    executable.display(),
+                    out.status.code().unwrap_or(-1)
+                )));
             }
-            _ => output::opoo(&format!(
-                "Failed to generate {shell} completions from {}",
+            std::fs::create_dir_all(output_path.parent().unwrap_or(Path::new("/")))?;
+            std::fs::write(&output_path, out.stdout)?;
+            Ok(())
+        })();
+        // Completions are a convenience: the install goes on without them.
+        if let Err(error) = written {
+            output::opoo(&format!(
+                "Failed to generate {shell} completions from {}: {error}",
                 executable.display()
-            )),
+            ));
         }
     }
     Ok(())
 }
 
-fn completion_path(cfg: &Config, dirs: &CaskDirs, shell: &str, base_name: &str) -> Option<PathBuf> {
+/// Where the completion artifact of `shell` puts a script called `base_name`.
+fn completion_path(dirs: &CaskDirs, shell: &str, base_name: &str) -> Option<PathBuf> {
     match shell {
-        "bash" => Some(dirs.bash_completion.join(base_name)),
-        "zsh" => Some(dirs.zsh_completion.join(format!("_{base_name}"))),
-        "fish" => Some(dirs.fish_completion.join(format!("{base_name}.fish"))),
-        "pwsh" => Some(
-            cfg.prefix
-                .join("share/pwsh/completions")
-                .join(format!("_{base_name}.ps1")),
-        ),
+        "bash" => Some(dirs.bash_completion.join(strip_extension(base_name))),
+        "zsh" => Some(dirs.zsh_completion.join(if base_name.starts_with('_') {
+            base_name.to_string()
+        } else {
+            format!("_{}", strip_extension(base_name))
+        })),
+        "fish" => Some(dirs.fish_completion.join(if base_name.ends_with(".fish") {
+            base_name.to_string()
+        } else {
+            format!("{}.fish", strip_extension(base_name))
+        })),
+        "pwsh" => Some(dirs.pwsh_completion.join(pwsh_name(base_name))),
         _ => None,
     }
 }
 
-/// `Utils::ShellCompletion.completion_shell_parameter`.
-fn shell_parameter(format: Option<&str>, shell: &str) -> Option<String> {
+/// `Utils::ShellCompletion.completion_shell_parameter`: the arguments that ask
+/// for a shell's completions, and the variables some generators want instead.
+fn shell_parameter(
+    format: Option<&str>,
+    shell: &str,
+    executable: &str,
+) -> (Vec<String>, Vec<(String, String)>) {
+    let name = if shell == "pwsh" { "powershell" } else { shell };
     match format {
-        None => Some(shell.to_string()),
-        Some("flag") => Some(format!("--{shell}")),
-        Some("arg") => Some(format!("--shell={shell}")),
-        Some("none") => None,
-        Some("click") => Some(format!("{}_SOURCE", shell.to_uppercase())),
-        Some(other) => Some(other.replace("{shell}", shell)),
+        None => (vec![name.to_string()], vec![]),
+        Some("arg") => (vec![format!("--shell={name}")], vec![]),
+        Some("clap") => (vec![], vec![("COMPLETE".into(), name.to_string())]),
+        Some("click") => {
+            let program = Path::new(executable)
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .to_uppercase()
+                .replace('-', "_");
+            (
+                vec![],
+                vec![(format!("_{program}_COMPLETE"), format!("{name}_source"))],
+            )
+        }
+        Some("cobra") => (vec!["completion".into(), name.to_string()], vec![]),
+        Some("flag") => (vec![format!("--{name}")], vec![]),
+        Some("none") => (vec![], vec![]),
+        Some("typer") => (
+            vec!["--show-completion".into(), name.to_string()],
+            vec![(
+                "_TYPER_COMPLETE_TEST_DISABLE_SHELL_DETECTION".into(),
+                "1".into(),
+            )],
+        ),
+        Some(prefix) => (vec![format!("{prefix}{shell}")], vec![]),
     }
 }
 
@@ -1424,689 +1848,107 @@ pub fn uninstall_specs(
     zap: bool,
     opts: ArtifactOptions,
 ) -> Result<()> {
-    let mut failures: Vec<String> = Vec::new();
-    for spec in specs {
-        if let Err(error) = uninstall_one(cfg, dirs, spec, ctx, opts, true) {
-            failures.push(error.to_string());
-        }
-    }
-    if zap {
-        let zaps: Vec<&ArtifactSpec> = specs.iter().filter(|s| s.kind == "zap").collect();
-        if zaps.is_empty() {
-            output::opoo(&format!("No zap stanza present for Cask '{}'", ctx.token));
-        } else {
-            output::ohai("Dispatching zap stanza");
-            for spec in zaps {
-                if let Err(error) = dispatch_uninstall(cfg, spec, ctx, opts, DispatchMode::Zap) {
-                    failures.push(error.to_string());
-                }
-            }
-        }
-    }
-    match failures.first() {
-        Some(first) => Err(Error::user(first.clone())),
-        None => Ok(()),
-    }
+    let transition = Transition {
+        skip_missing: true,
+        ..Transition::default()
+    };
+    uninstall_specs_with(cfg, dirs, specs, ctx, zap, opts, &transition)
 }
 
+/// `Cask::Installer#uninstall_artifacts`: the preflight steps, the `uninstall`
+/// and `zap` directives, the other artifacts, and last the directives that
+/// clean up behind them. The first failure stops the run, so the records that
+/// allow another attempt stay.
+pub fn uninstall_specs_with(
+    cfg: &Config,
+    dirs: &CaskDirs,
+    specs: &[ArtifactSpec],
+    ctx: &CaskContext,
+    zap: bool,
+    opts: ArtifactOptions,
+    transition: &Transition,
+) -> Result<()> {
+    let stanzas = |kind: &'static str| specs.iter().filter(move |s| s.kind == kind);
+    if zap && stanzas("zap").next().is_none() {
+        output::opoo(&format!("No zap stanza present for Cask '{}'", ctx.token));
+    }
+    let mut directive_specs: Vec<&ArtifactSpec> = stanzas("uninstall").collect();
+    if zap {
+        directive_specs.extend(stanzas("zap"));
+    }
+    let apps: Vec<PathBuf> = moved_targets(cfg, dirs, ctx, specs)
+        .into_iter()
+        .filter(|(kind, _)| kind == "app")
+        .map(|(_, target)| target)
+        .collect();
+    let dispatch = |deferred: bool| {
+        directives::dispatch(
+            cfg,
+            &directive_specs,
+            &apps,
+            ctx,
+            opts,
+            transition,
+            deferred,
+        )
+    };
+
+    let (before, after): (Vec<&ArtifactSpec>, Vec<&ArtifactSpec>) = specs
+        .iter()
+        .filter(|s| !matches!(s.kind.as_str(), "uninstall" | "zap"))
+        .partition(|s| sort_index(&s.kind) < sort_index("uninstall"));
+    for spec in before {
+        uninstall_one(cfg, dirs, spec, ctx, opts, transition)?;
+    }
+    dispatch(false)?;
+    for spec in after {
+        uninstall_one(cfg, dirs, spec, ctx, opts, transition)?;
+    }
+    dispatch(true)
+}
+
+/// One artifact's `uninstall_phase`.
 fn uninstall_one(
     cfg: &Config,
     dirs: &CaskDirs,
     spec: &ArtifactSpec,
     ctx: &CaskContext,
     opts: ArtifactOptions,
-    skip: bool,
+    transition: &Transition,
 ) -> Result<()> {
     let kind = spec.kind.as_str();
     if MOVED_KINDS.contains(&kind) {
-        return move_back(cfg, dirs, spec, ctx, opts, skip);
+        move_back(cfg, dirs, spec, ctx, opts, transition)?;
+        return refresh_caches(kind);
     }
     if SYMLINKED_KINDS.contains(&kind) {
         return unlink_artifact(cfg, dirs, spec, ctx, opts);
     }
     match kind {
-        "uninstall" => {
-            dispatch_uninstall(cfg, spec, ctx, opts, DispatchMode::Uninstall)?;
-            dispatch_uninstall(cfg, spec, ctx, opts, DispatchMode::PostUninstall)
+        "preflight_steps" | "postflight_steps" => {
+            run_steps(cfg, dirs, spec, ctx, Phase::Uninstall, transition)
         }
-        "preflight_steps" | "postflight_steps" if opts.dry_run => Ok(()),
-        "uninstall_preflight_steps" | "uninstall_postflight_steps" if opts.dry_run => Ok(()),
-        "preflight_steps" | "postflight_steps" => run_steps(cfg, dirs, spec, ctx, Phase::Uninstall),
         "uninstall_preflight_steps" | "uninstall_postflight_steps" => {
-            run_steps(cfg, dirs, spec, ctx, Phase::Install)
+            run_steps(cfg, dirs, spec, ctx, Phase::UninstallSteps, transition)
         }
         "generate_completions_from_executable" => {
-            let options = spec
-                .args
-                .iter()
-                .filter_map(Value::as_object)
-                .next()
-                .cloned()
-                .unwrap_or_default();
-            let shells: Vec<String> = options
-                .get("shells")
-                .and_then(Value::as_array)
-                .map(|a| {
-                    a.iter()
-                        .filter_map(Value::as_str)
-                        .map(|s| sym(s).to_string())
-                        .collect()
-                })
-                .unwrap_or_else(|| vec!["bash".into(), "zsh".into(), "fish".into()]);
-            let base_name = options
-                .get("base_name")
-                .and_then(Value::as_str)
-                .map(str::to_string)
-                .unwrap_or_else(|| ctx.token.clone());
-            for shell in shells {
-                if let Some(path) = completion_path(cfg, dirs, &shell, &base_name) {
-                    if opts.dry_run {
-                        if path.exists() {
-                            output::ohai(&format!("Would remove completion '{}'", path.display()));
-                        }
-                        continue;
-                    }
-                    let _ = std::fs::remove_file(path);
-                }
-            }
-            Ok(())
-        }
-        // `zap` runs only under `--zap`, handled by the caller.
-        _ => Ok(()),
-    }
-}
-
-// -------------------------------------------- uninstall/zap directives
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum DispatchMode {
-    /// `Uninstall#uninstall_phase`: everything except `rmdir`.
-    Uninstall,
-    /// `Uninstall#post_uninstall_phase`: `rmdir` only.
-    PostUninstall,
-    /// `Zap#zap_phase`: every directive.
-    Zap,
-}
-
-/// `AbstractUninstall::ORDERED_DIRECTIVES`.
-pub const ORDERED_DIRECTIVES: &[&str] = &[
-    "early_script",
-    "launchctl",
-    "quit",
-    "signal",
-    "login_item",
-    "kext",
-    "script",
-    "pkgutil",
-    "delete",
-    "trash",
-    "rmdir",
-];
-
-/// The directives of an `uninstall`/`zap` stanza, in Homebrew's run order.
-pub fn ordered_directives(spec: &ArtifactSpec) -> Vec<(String, Value)> {
-    let Some(map) = spec.args.iter().filter_map(Value::as_object).next() else {
-        return vec![];
-    };
-    ORDERED_DIRECTIVES
-        .iter()
-        .filter_map(|name| {
-            map.get(*name)
-                .map(|value| ((*name).to_string(), value.clone()))
-        })
-        .collect()
-}
-
-fn dispatch_uninstall(
-    cfg: &Config,
-    spec: &ArtifactSpec,
-    ctx: &CaskContext,
-    opts: ArtifactOptions,
-    mode: DispatchMode,
-) -> Result<()> {
-    for (name, value) in ordered_directives(spec) {
-        let wanted = match mode {
-            DispatchMode::Uninstall => name != "rmdir",
-            DispatchMode::PostUninstall => name == "rmdir",
-            DispatchMode::Zap => true,
-        };
-        if !wanted {
-            continue;
-        }
-        run_directive(cfg, &name, &value, ctx, opts)?;
-    }
-    Ok(())
-}
-
-fn as_list(value: &Value) -> Vec<Value> {
-    match value {
-        Value::Array(items) => items.clone(),
-        Value::Null => vec![],
-        other => vec![other.clone()],
-    }
-}
-
-fn run_directive(
-    cfg: &Config,
-    name: &str,
-    value: &Value,
-    ctx: &CaskContext,
-    opts: ArtifactOptions,
-) -> Result<()> {
-    match name {
-        "early_script" | "script" => run_uninstall_script(cfg, value, ctx, opts),
-        "launchctl" => {
-            for service in as_list(value).iter().filter_map(Value::as_str) {
-                output::ohai(&format!("Removing launchctl service {service}"));
-                if opts.dry_run {
+            let completions = GeneratedCompletions::read(spec, ctx)?;
+            for shell in &completions.shells {
+                let Some(path) = completion_path(dirs, shell, &completions.base_name) else {
                     continue;
-                }
-                let _ = Command::new("/bin/launchctl")
-                    .args(["remove", service])
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status();
-                for dir in [
-                    cfg.home.join("Library/LaunchAgents"),
-                    PathBuf::from("/Library/LaunchAgents"),
-                    PathBuf::from("/Library/LaunchDaemons"),
-                ] {
-                    let plist = dir.join(format!("{service}.plist"));
-                    if plist.exists() {
-                        let _ = std::fs::remove_file(plist);
-                    }
-                }
-            }
-            Ok(())
-        }
-        "quit" => {
-            for bundle_id in as_list(value).iter().filter_map(Value::as_str) {
-                quit_application(bundle_id, opts);
-            }
-            Ok(())
-        }
-        "signal" => {
-            if !automation_allowed() {
-                return Ok(());
-            }
-            for pair in signal_pairs(value) {
-                send_signal(&pair.0, &pair.1, opts);
-            }
-            Ok(())
-        }
-        "login_item" => {
-            for item in as_list(value).iter().filter_map(Value::as_str) {
-                output::ohai(&format!("Removing login item {item}"));
-                if opts.dry_run || !automation_allowed() {
-                    continue;
-                }
-                let script = format!(
-                    "tell application \"System Events\" to delete every login item whose name is \"{}\"",
-                    item.replace('"', "\\\"")
-                );
-                let _ = Command::new("osascript")
-                    .args(["-e", &script])
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status();
-            }
-            Ok(())
-        }
-        "kext" => {
-            for kext in as_list(value).iter().filter_map(Value::as_str) {
-                output::ohai(&format!("Unloading kernel extension {kext}"));
-                if opts.dry_run {
-                    continue;
-                }
-                let _ = steps::run_tool(
-                    "/sbin/kextunload",
-                    &["-b".to_string(), kext.to_string()],
-                    &[],
-                    true,
-                );
-            }
-            Ok(())
-        }
-        "pkgutil" => {
-            output::ohai("Uninstalling packages with `sudo` (which may request your password)...");
-            for pattern in as_list(value).iter().filter_map(Value::as_str) {
-                for package_id in pkgutil_packages(pattern) {
-                    println!("{package_id}");
-                    if opts.dry_run {
-                        continue;
-                    }
-                    forget_package(&package_id)?;
-                }
-            }
-            Ok(())
-        }
-        "delete" => {
-            let paths = resolve_directive_paths(cfg, "delete", value);
-            if paths.is_empty() {
-                return Ok(());
-            }
-            output::ohai(if opts.dry_run {
-                "Would remove files:"
-            } else {
-                "Removing files:"
-            });
-            for path in paths {
-                println!("{}", printable(cfg, &path));
-                if !opts.dry_run {
-                    let _ = super::unpack::remove_path(&path);
-                }
-            }
-            Ok(())
-        }
-        "trash" => {
-            let paths = resolve_directive_paths(cfg, "trash", value);
-            if paths.is_empty() {
-                return Ok(());
-            }
-            output::ohai(if opts.dry_run {
-                "Would trash files:"
-            } else {
-                "Trashing files:"
-            });
-            for path in &paths {
-                println!("{}", printable(cfg, path));
-            }
-            if opts.dry_run {
-                return Ok(());
-            }
-            let untrashable = trash_paths(cfg, &paths);
-            if !untrashable.is_empty() {
-                output::opoo("The following files could not be trashed, please do so manually:");
-                for path in untrashable {
-                    eprintln!("{}", path.display());
-                }
-            }
-            Ok(())
-        }
-        "rmdir" => {
-            let paths = resolve_directive_paths(cfg, "rmdir", value);
-            if paths.is_empty() {
-                return Ok(());
-            }
-            output::ohai(if opts.dry_run {
-                "Would remove directories if empty:"
-            } else {
-                "Removing directories if empty:"
-            });
-            for path in paths {
-                println!("{}", printable(cfg, &path));
-                if !opts.dry_run {
-                    recursive_rmdir(&path);
+                };
+                if path.exists()
+                    && let Err(error) = perms::remove(&path)
+                {
+                    output::opoo(&format!(
+                        "Failed to remove {shell} generated completions: {error}"
+                    ));
                 }
             }
             Ok(())
         }
         _ => Ok(()),
     }
-}
-
-/// `directives[:signal] = Array(directives[:signal]).flatten.each_slice(2)`.
-fn signal_pairs(value: &Value) -> Vec<(String, String)> {
-    let mut flat: Vec<String> = Vec::new();
-    fn flatten(value: &Value, out: &mut Vec<String>) {
-        match value {
-            Value::Array(items) => items.iter().for_each(|v| flatten(v, out)),
-            Value::String(s) => out.push(s.clone()),
-            _ => {}
-        }
-    }
-    flatten(value, &mut flat);
-    flat.chunks(2)
-        .filter(|c| c.len() == 2)
-        .map(|c| (c[0].clone(), c[1].clone()))
-        .collect()
-}
-
-/// `AbstractUninstall#each_resolved_path`: expand `~`, refuse relative paths
-/// and paths with `.`/`..` segments, then glob.
-pub fn resolve_directive_paths(cfg: &Config, action: &str, value: &Value) -> Vec<PathBuf> {
-    let mut out = Vec::new();
-    for path in as_list(value).iter().filter_map(Value::as_str) {
-        let resolved = if path == "~" {
-            cfg.home.clone()
-        } else if let Some(rest) = path.strip_prefix("~/") {
-            cfg.home.join(rest)
-        } else {
-            PathBuf::from(path)
-        };
-        if !resolved.is_absolute() {
-            output::opoo(&format!("Skipping {action} for relative path '{path}'."));
-            continue;
-        }
-        if resolved
-            .components()
-            .any(|c| matches!(c.as_os_str().to_str(), Some(".") | Some("..")))
-        {
-            output::opoo(&format!(
-                "Skipping {action} for path with relative segments '{path}'."
-            ));
-            continue;
-        }
-        let text = resolved.to_string_lossy().into_owned();
-        if text.contains(['*', '?', '[']) {
-            if let Ok(paths) = glob::glob(&text) {
-                out.extend(paths.flatten());
-            }
-        } else if resolved.exists() || resolved.is_symlink() {
-            out.push(resolved);
-        }
-    }
-    out
-}
-
-fn run_uninstall_script(
-    cfg: &Config,
-    value: &Value,
-    ctx: &CaskContext,
-    opts: ArtifactOptions,
-) -> Result<()> {
-    let (executable, args, sudo) = match value {
-        Value::String(s) => (s.clone(), vec![], false),
-        Value::Object(map) => (
-            map.get("executable")
-                .and_then(Value::as_str)
-                .ok_or_else(|| Error::user("uninstall :script without :executable.".to_string()))?
-                .to_string(),
-            map.get("args")
-                .and_then(Value::as_array)
-                .map(|a| {
-                    a.iter()
-                        .filter_map(Value::as_str)
-                        .map(str::to_string)
-                        .collect()
-                })
-                .unwrap_or_default(),
-            map.get("sudo") == Some(&Value::Bool(true)),
-        ),
-        _ => return Ok(()),
-    };
-
-    output::ohai(&format!("Running uninstall script {executable}"));
-    let path = staged_path_join_executable(ctx, &executable);
-    if !path.exists() {
-        let message = format!("uninstall script {executable} does not exist");
-        if !opts.force {
-            return Err(Error::user(format!("{message}.")));
-        }
-        output::opoo(&format!("{message}; skipping."));
-        return Ok(());
-    }
-    if opts.dry_run {
-        println!("{}{}", if sudo { "sudo " } else { "" }, path.display());
-        return Ok(());
-    }
-    let path_env = format!(
-        "{}:{}:{}",
-        cfg.prefix.join("bin").display(),
-        cfg.prefix.join("sbin").display(),
-        std::env::var("PATH").unwrap_or_default()
-    );
-    let mut command = if sudo {
-        let mut c = Command::new("/usr/bin/sudo");
-        c.arg("-E").arg("--").arg(&path);
-        c
-    } else {
-        Command::new(&path)
-    };
-    command.args(&args).env("PATH", path_env);
-    let status = command.status()?;
-    if !status.success() {
-        return Err(Error::user(format!(
-            "Failure while executing; `{}` exited with {}.",
-            path.display(),
-            status.code().unwrap_or(-1)
-        )));
-    }
-    Ok(())
-}
-
-/// Whether fastbrew may drive AppleScript automation (`quit`, `signal`,
-/// `login_item`). Homebrew skips `quit` when there is no GUI session
-/// (`User#gui?`); `FASTBREW_NO_CASK_AUTOMATION=1` additionally suppresses it
-/// so integration tests never raise a TCC prompt.
-fn automation_allowed() -> bool {
-    if std::env::var_os("FASTBREW_NO_CASK_AUTOMATION").is_some_and(|v| !v.is_empty()) {
-        return false;
-    }
-    gui_session()
-}
-
-/// `User#gui?`: the current user owns a console login session.
-fn gui_session() -> bool {
-    let Ok(user) = std::env::var("USER") else {
-        return false;
-    };
-    Command::new("/usr/bin/who")
-        .output()
-        .ok()
-        .map(|o| {
-            String::from_utf8_lossy(&o.stdout)
-                .lines()
-                .any(|line| line.starts_with(&user) && line.contains("console"))
-        })
-        .unwrap_or(false)
-}
-
-fn quit_application(bundle_id: &str, opts: ArtifactOptions) {
-    if opts.dry_run {
-        output::ohai(&format!("Quitting application '{bundle_id}'..."));
-        return;
-    }
-    if !automation_allowed() {
-        output::opoo(&format!(
-            "Not logged into a GUI; skipping quitting application ID '{bundle_id}'."
-        ));
-        return;
-    }
-    // `AbstractUninstall#uninstall_quit`: `next unless running?(bundle_id)`.
-    // Telling a stopped application to quit would launch it first.
-    if !application_running(bundle_id) {
-        return;
-    }
-    output::ohai(&format!("Quitting application '{bundle_id}'..."));
-    let script = format!("tell application id \"{bundle_id}\" to quit");
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    loop {
-        let ok = Command::new("osascript")
-            .args(["-e", &script])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
-        if ok && !application_running(bundle_id) {
-            println!("Application '{bundle_id}' quit successfully.");
-            return;
-        }
-        if std::time::Instant::now() >= deadline {
-            output::opoo(&format!(
-                "Application '{bundle_id}' did not quit. Enable Automation access for \"Terminal → System Events\" in:\n  System Settings → Privacy & Security → Automation\nif you haven't already."
-            ));
-            return;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(250));
-    }
-}
-
-fn application_running(bundle_id: &str) -> bool {
-    let script = "'use strict';\nObjC.import('stdlib')\nfunction run(argv) {\n  try {\n    var app = Application(argv[0])\n    if (app.running()) { $.exit(0) }\n  } catch (err) { }\n  $.exit(1)\n}\n";
-    Command::new("osascript")
-        .args(["-l", "JavaScript", "-e", script, bundle_id])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
-}
-
-fn send_signal(signal: &str, bundle_id: &str, opts: ArtifactOptions) {
-    output::ohai(&format!(
-        "Signalling '{signal}' to application ID '{bundle_id}'"
-    ));
-    if opts.dry_run {
-        return;
-    }
-    for pid in running_pids(bundle_id) {
-        let _ = Command::new("/bin/kill")
-            .arg(format!("-{signal}"))
-            .arg(pid.to_string())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-    }
-}
-
-/// `AbstractUninstall#running_processes`: `launchctl list` entries whose label
-/// matches the bundle id.
-fn running_pids(bundle_id: &str) -> Vec<i32> {
-    let Ok(out) = Command::new("/bin/launchctl").arg("list").output() else {
-        return vec![];
-    };
-    String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .skip(1)
-        .filter_map(|line| {
-            let mut fields = line.split('\t');
-            let pid: i32 = fields.next()?.trim().parse().ok()?;
-            let _state = fields.next()?;
-            let label = fields.next()?.trim();
-            let base = label.strip_prefix("application.").unwrap_or(label);
-            let matches = base == bundle_id
-                || base.strip_prefix(bundle_id).is_some_and(|rest| {
-                    rest.split('.')
-                        .all(|p| p.is_empty() || p.chars().all(|c| c.is_ascii_digit()))
-                });
-            (pid != 0 && matches).then_some(pid)
-        })
-        .collect()
-}
-
-fn pkgutil_packages(pattern: &str) -> Vec<String> {
-    Command::new("/usr/sbin/pkgutil")
-        .arg(format!("--pkgs={pattern}"))
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| {
-            String::from_utf8_lossy(&o.stdout)
-                .lines()
-                .map(str::trim)
-                .filter(|l| !l.is_empty())
-                .map(str::to_string)
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
-/// `Cask::Pkg#uninstall`: delete the package's files, then forget the receipt.
-fn forget_package(package_id: &str) -> Result<()> {
-    let info = Command::new("/usr/sbin/pkgutil")
-        .args(["--pkg-info-plist", package_id])
-        .output()?;
-    let root = plist::Value::from_reader_xml(std::io::Cursor::new(&info.stdout))
-        .ok()
-        .and_then(|v| {
-            let dict = v.as_dictionary()?.clone();
-            let volume = dict.get("volume")?.as_string()?.to_string();
-            let location = dict.get("install-location")?.as_string()?.to_string();
-            Some(PathBuf::from(volume).join(location.trim_start_matches('/')))
-        })
-        .unwrap_or_else(|| PathBuf::from("/"));
-
-    let files = Command::new("/usr/sbin/pkgutil")
-        .args(["--files", package_id])
-        .output()?;
-    let mut paths: Vec<PathBuf> = String::from_utf8_lossy(&files.stdout)
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .map(|l| root.join(l))
-        .collect();
-    // Deepest first so directories empty out before they are removed.
-    paths.sort_by_key(|p| std::cmp::Reverse(p.components().count()));
-    for path in paths {
-        let Ok(metadata) = std::fs::symlink_metadata(&path) else {
-            continue;
-        };
-        let args = if metadata.is_dir() && !metadata.file_type().is_symlink() {
-            vec!["-d".to_string()]
-        } else {
-            vec!["-f".to_string()]
-        };
-        let _ = steps::run_tool("/bin/rm", &args, std::slice::from_ref(&path), true);
-    }
-    steps::run_tool(
-        "/usr/sbin/pkgutil",
-        &["--forget".to_string(), package_id.to_string()],
-        &[],
-        true,
-    )
-}
-
-/// `Cask::Utils::Trash.trash`: move into the user's Trash, uniquifying the name.
-/// Returns the paths that could not be trashed.
-pub fn trash_paths(cfg: &Config, paths: &[PathBuf]) -> Vec<PathBuf> {
-    let trash = cfg.home.join(".Trash");
-    let mut failed = Vec::new();
-    if std::fs::create_dir_all(&trash).is_err() {
-        return paths.to_vec();
-    }
-    for path in paths {
-        let basename = path
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .into_owned();
-        let mut destination = trash.join(&basename);
-        let mut suffix = 1;
-        while destination.exists() || destination.is_symlink() {
-            destination = trash.join(format!("{basename} {suffix}"));
-            suffix += 1;
-            if suffix > 1000 {
-                break;
-            }
-        }
-        if super::unpack::move_path(path, &destination).is_err() {
-            failed.push(path.clone());
-        }
-    }
-    failed
-}
-
-/// `AbstractUninstall#recursive_rmdir`: remove a directory tree that holds
-/// nothing but directories and `.DS_Store` files.
-fn recursive_rmdir(path: &Path) -> bool {
-    if path.is_symlink() || !path.is_dir() {
-        return false;
-    }
-    let Ok(entries) = std::fs::read_dir(path) else {
-        return false;
-    };
-    let children: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
-    let ds_store = path.join(".DS_Store");
-    for child in &children {
-        if *child == ds_store {
-            continue;
-        }
-        if !child.is_dir() || child.is_symlink() {
-            return false;
-        }
-    }
-    for child in &children {
-        if *child == ds_store {
-            let _ = std::fs::remove_file(child);
-            continue;
-        }
-        if !recursive_rmdir(child) {
-            return false;
-        }
-    }
-    std::fs::remove_dir(path).is_ok()
 }
 
 // --------------------------------------------------------------- receipt
@@ -2340,21 +2182,6 @@ mod tests {
     }
 
     #[test]
-    fn signal_pairs_flatten() {
-        assert_eq!(
-            signal_pairs(&serde_json::json!([["TERM", "com.a"], ["KILL", "com.b"]])),
-            vec![
-                ("TERM".to_string(), "com.a".to_string()),
-                ("KILL".to_string(), "com.b".to_string())
-            ]
-        );
-        assert_eq!(
-            signal_pairs(&serde_json::json!(["TERM", "com.a"])),
-            vec![("TERM".to_string(), "com.a".to_string())]
-        );
-    }
-
-    #[test]
     fn pkg_command_construction() {
         let (program, args) =
             pkg_command(Path::new("/Caskroom/demo/1.0/Demo.pkg"), None, false, false);
@@ -2429,9 +2256,16 @@ mod tests {
         );
 
         // Installing again over the moved app is refused without `--force`.
-        let err = move_artifact(&cfg, &dirs, &specs[0], &ctx, ArtifactOptions::default())
-            .unwrap_err()
-            .to_string();
+        let err = move_artifact(
+            &cfg,
+            &dirs,
+            &specs[0],
+            &ctx,
+            ArtifactOptions::default(),
+            &Transition::default(),
+        )
+        .unwrap_err()
+        .to_string();
         assert_eq!(
             err,
             format!(
@@ -2481,5 +2315,322 @@ mod tests {
         };
         install_specs(&cfg, &dirs, &specs, &ctx, opts).unwrap();
         assert!(ctx.staged_path.join("Demo.app").is_symlink());
+    }
+
+    fn demo(raw: Value) -> CaskEntry {
+        let mut cask: CaskEntry = serde_json::from_value(serde_json::json!({
+            "version": "1.0",
+            "raw_artifacts": raw
+        }))
+        .unwrap();
+        cask.token = "demo".into();
+        cask
+    }
+
+    fn write(path: &Path, text: &str) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+
+    fn message(result: Result<()>) -> String {
+        result.unwrap_err().to_string()
+    }
+
+    /// Only artifacts with an install phase come back out when an install
+    /// fails: dispatching the `uninstall` stanza would delete files that the
+    /// failed install never put there.
+    #[test]
+    fn a_failed_install_does_not_dispatch_the_uninstall_stanza() {
+        let (tmp, cfg, dirs) = fixture();
+        let keep = cfg.home.join("Library/Demo/data");
+        write(&keep, "mine");
+        let cask = demo(serde_json::json!([
+            [":app", ["Demo.app"]],
+            [":binary", ["missing"]],
+            [":uninstall", {":delete": keep.to_string_lossy()}]
+        ]));
+        let ctx = CaskContext::from_entry(&cfg, &cask);
+        write(&ctx.staged_path.join("Demo.app/Contents/x"), "x");
+        let specs = artifact_specs(&cfg, &dirs, &cask);
+        let error = message(install_specs(
+            &cfg,
+            &dirs,
+            &specs,
+            &ctx,
+            ArtifactOptions::default(),
+        ));
+        assert!(error.contains("symlink source"), "{error}");
+        assert!(!dirs.appdir.join("Demo.app").exists());
+        assert!(ctx.staged_path.join("Demo.app/Contents/x").is_file());
+        assert_eq!(std::fs::read_to_string(&keep).unwrap(), "mine");
+        drop(tmp);
+    }
+
+    /// The app was there before the install, so an install whose records
+    /// cannot be written leaves it there.
+    #[test]
+    fn an_adopted_app_survives_a_failed_install() {
+        let (_tmp, cfg, dirs) = fixture();
+        let cask = demo(serde_json::json!([
+            [":app", ["Demo.app"]],
+            [":font", ["Demo.ttf"]]
+        ]));
+        let ctx = CaskContext::from_entry(&cfg, &cask);
+        let app = dirs.appdir.join("Demo.app");
+        write(&ctx.staged_path.join("Demo.app/Contents/x"), "same");
+        write(&ctx.staged_path.join("Demo.ttf"), "font");
+        write(&app.join("Contents/x"), "same");
+        let specs = artifact_specs(&cfg, &dirs, &cask);
+        let opts = ArtifactOptions {
+            adopt: true,
+            ..ArtifactOptions::default()
+        };
+        let result = install_specs_with(
+            &cfg,
+            &dirs,
+            &specs,
+            &ctx,
+            opts,
+            &Transition::default(),
+            |adopted| {
+                assert_eq!(adopted, std::slice::from_ref(&app));
+                Err(Error::user("no records"))
+            },
+        );
+        assert_eq!(message(result), "no records");
+        assert!(app.join("Contents/x").is_file());
+        assert!(!dirs.fontdir.join("Demo.ttf").exists());
+    }
+
+    /// An upgrade refills the app's own directory, which is what keeps its
+    /// Dock position and the permissions macOS granted it.
+    #[test]
+    fn an_upgrade_keeps_the_directory_of_the_app() {
+        use std::os::unix::fs::MetadataExt;
+        let (_tmp, cfg, dirs) = fixture();
+        let cask = demo(serde_json::json!([[":app", ["Demo.app"]]]));
+        let old = CaskContext::from_entry(&cfg, &cask);
+        let mut new = old.clone();
+        new.staged_path = old.caskroom_path.join("2.0");
+        write(&old.staged_path.join("Demo.app/Contents/old"), "1");
+        write(&new.staged_path.join("Demo.app/Contents/new"), "2");
+        let specs = artifact_specs(&cfg, &dirs, &cask);
+        let opts = ArtifactOptions::default();
+        install_specs(&cfg, &dirs, &specs, &old, opts).unwrap();
+        let app = dirs.appdir.join("Demo.app");
+        let inode = std::fs::metadata(&app).unwrap().ino();
+
+        let transition = Transition {
+            upgrade: true,
+            counterpart: Some(moved_targets(&cfg, &dirs, &new, &specs)),
+            ..Transition::default()
+        };
+        uninstall_specs_with(&cfg, &dirs, &specs, &old, false, opts, &transition).unwrap();
+        assert!(old.staged_path.join("Demo.app/Contents/old").is_file());
+        assert!(is_empty_dir(&app));
+        install_specs_with(&cfg, &dirs, &specs, &new, opts, &transition, |_| Ok(())).unwrap();
+        assert_eq!(std::fs::metadata(&app).unwrap().ino(), inode);
+        assert!(app.join("Contents/new").is_file());
+        assert!(!app.join("Contents/old").exists());
+    }
+
+    #[test]
+    fn a_deleted_app_is_an_error_only_when_it_has_to_be_there() {
+        let (_tmp, cfg, dirs) = fixture();
+        let cask = demo(serde_json::json!([[":app", ["Demo.app"]]]));
+        let ctx = CaskContext::from_entry(&cfg, &cask);
+        write(&ctx.staged_path.join("Demo.app/x"), "x");
+        let specs = artifact_specs(&cfg, &dirs, &cask);
+        let opts = ArtifactOptions::default();
+        install_specs(&cfg, &dirs, &specs, &ctx, opts).unwrap();
+        std::fs::remove_dir_all(dirs.appdir.join("Demo.app")).unwrap();
+
+        let strict = Transition::default();
+        let error = message(uninstall_specs_with(
+            &cfg, &dirs, &specs, &ctx, false, opts, &strict,
+        ));
+        assert_eq!(
+            error,
+            format!(
+                "It seems the App source '{}' is not there.",
+                dirs.appdir.join("Demo.app").display()
+            )
+        );
+        uninstall_specs(&cfg, &dirs, &specs, &ctx, false, opts).unwrap();
+    }
+
+    #[test]
+    fn nobody_else_may_write_to_an_installed_app() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_tmp, cfg, dirs) = fixture();
+        let cask = demo(serde_json::json!([[":app", ["Demo.app"]]]));
+        let ctx = CaskContext::from_entry(&cfg, &cask);
+        let file = ctx.staged_path.join("Demo.app/x");
+        write(&file, "x");
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o666)).unwrap();
+        let specs = artifact_specs(&cfg, &dirs, &cask);
+        install_specs(&cfg, &dirs, &specs, &ctx, ArtifactOptions::default()).unwrap();
+        let mode = std::fs::metadata(dirs.appdir.join("Demo.app/x"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o644);
+    }
+
+    /// `--force` replaces this cask's own link and nothing else.
+    #[test]
+    fn links_never_replace_what_something_else_owns() {
+        let (_tmp, cfg, dirs) = fixture();
+        let cask = demo(serde_json::json!([[":binary", ["tool"]]]));
+        let ctx = CaskContext::from_entry(&cfg, &cask);
+        write(&ctx.staged_path.join("tool"), "new");
+        let specs = artifact_specs(&cfg, &dirs, &cask);
+        let bin = cfg.prefix.join("bin/tool");
+        let force = ArtifactOptions {
+            force: true,
+            ..ArtifactOptions::default()
+        };
+        let link = |opts| link_artifact(&cfg, &dirs, &specs[0], &ctx, opts);
+
+        write(&bin, "someone else's");
+        assert_eq!(
+            message(link(force)),
+            format!("It seems there is already a Binary at '{}'.", bin.display())
+        );
+        assert_eq!(std::fs::read_to_string(&bin).unwrap(), "someone else's");
+
+        // A formula's link stays, and the install goes on without this one.
+        std::fs::remove_file(&bin).unwrap();
+        let keg = cfg.cellar.join("tool/1.0/bin/tool");
+        write(&keg, "formula");
+        std::os::unix::fs::symlink(&keg, &bin).unwrap();
+        link(force).unwrap();
+        assert_eq!(std::fs::read_link(&bin).unwrap(), keg);
+
+        // A link that leads nowhere is nobody's.
+        std::fs::remove_file(&bin).unwrap();
+        std::os::unix::fs::symlink("/nonexistent/tool", &bin).unwrap();
+        link(ArtifactOptions::default()).unwrap();
+        assert_eq!(
+            std::fs::read_link(&bin).unwrap(),
+            ctx.staged_path.join("tool")
+        );
+        // Linking again is fine, with and without `--force`.
+        link(ArtifactOptions::default()).unwrap();
+        link(force).unwrap();
+        assert!(bin.exists());
+    }
+
+    #[test]
+    fn command_wrapper_is_an_env_script() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_tmp, cfg, dirs) = fixture();
+        let cask = demo(serde_json::json!([
+            [":command_wrapper", ["demo"],
+             {":executable": "$APPDIR/Demo.app/run me", ":args": ["--a b"], ":env": {"X": "1"}}]
+        ]));
+        let ctx = CaskContext::from_entry(&cfg, &cask);
+        let specs = artifact_specs(&cfg, &dirs, &cask);
+        install_specs(&cfg, &dirs, &specs, &ctx, ArtifactOptions::default()).unwrap();
+        let script = ctx.staged_path.join(".homebrew-command-wrappers/demo");
+        assert_eq!(
+            std::fs::read_to_string(&script).unwrap(),
+            format!(
+                "#!/bin/bash\nX=\"1\" exec \"{}/Demo.app/run me\" --a\\ b \"$@\"\n",
+                dirs.appdir.display()
+            )
+        );
+        let mode = std::fs::metadata(&script).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o555);
+        assert_eq!(
+            std::fs::read_link(cfg.prefix.join("bin/demo")).unwrap(),
+            script
+        );
+    }
+
+    #[test]
+    fn generated_script_stays_inside_the_staged_cask() {
+        let (tmp, cfg, dirs) = fixture();
+        let run = |path: &str| {
+            let cask = demo(serde_json::json!([
+                [":generated_script", [path], {":content": "#!/bin/sh\n"}]
+            ]));
+            let ctx = CaskContext::from_entry(&cfg, &cask);
+            std::fs::create_dir_all(&ctx.staged_path).unwrap();
+            let _ = std::os::unix::fs::symlink(tmp.path(), ctx.staged_path.join("out"));
+            let specs = artifact_specs(&cfg, &dirs, &cask);
+            install_specs(&cfg, &dirs, &specs, &ctx, ArtifactOptions::default())
+        };
+        assert!(message(run("../x.sh")).contains("requires a path within the staged cask"));
+        assert!(message(run("/tmp/x.sh")).contains("requires a path within the staged cask"));
+        assert!(message(run("out/x.sh")).contains("path contains a symlink"));
+        assert!(!tmp.path().join("x.sh").exists());
+        run("sub/x.sh").unwrap();
+    }
+
+    #[test]
+    fn completion_parameters() {
+        let of = |format: Option<&str>, shell: &str| shell_parameter(format, shell, "/x/my-tool");
+        assert_eq!(of(None, "pwsh").0, ["powershell"]);
+        assert_eq!(of(Some("arg"), "zsh").0, ["--shell=zsh"]);
+        assert_eq!(of(Some("cobra"), "pwsh").0, ["completion", "powershell"]);
+        assert_eq!(of(Some("--completion="), "fish").0, ["--completion=fish"]);
+        assert_eq!(
+            of(Some("click"), "bash").1,
+            [("_MY_TOOL_COMPLETE".to_string(), "bash_source".to_string())]
+        );
+        assert_eq!(
+            of(Some("clap"), "bash").1,
+            [("COMPLETE".to_string(), "bash".to_string())]
+        );
+        assert_eq!(default_completion_shells(None), ["bash", "zsh", "fish"]);
+        assert_eq!(
+            default_completion_shells(Some("typer")).last().unwrap(),
+            "pwsh"
+        );
+    }
+
+    /// Completions are written where the uninstall removes them, and a
+    /// generator that fails does not fail the install.
+    #[test]
+    fn generated_completions_come_and_go() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_tmp, cfg, dirs) = fixture();
+        let cask = demo(serde_json::json!([
+            [":generate_completions_from_executable", ["tool"],
+             {":shell_parameter_format": ":cobra", ":base_name": "tool"}]
+        ]));
+        let ctx = CaskContext::from_entry(&cfg, &cask);
+        let tool = ctx.staged_path.join("tool");
+        write(
+            &tool,
+            "#!/bin/sh\n[ \"$2\" = fish ] && exit 1\necho \"$@\"\n",
+        );
+        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let specs = artifact_specs(&cfg, &dirs, &cask);
+        let opts = ArtifactOptions::default();
+        install_specs(&cfg, &dirs, &specs, &ctx, opts).unwrap();
+        let zsh = dirs.zsh_completion.join("_tool");
+        assert_eq!(std::fs::read_to_string(&zsh).unwrap(), "completion zsh\n");
+        assert!(dirs.pwsh_completion.join("_tool.ps1").is_file());
+        assert!(!dirs.fish_completion.join("tool.fish").exists());
+        uninstall_specs(&cfg, &dirs, &specs, &ctx, false, opts).unwrap();
+        assert!(!zsh.exists());
+        assert!(!dirs.pwsh_completion.join("_tool.ps1").exists());
+    }
+
+    #[test]
+    fn a_failed_run_keeps_its_temporary_files() {
+        let (_tmp, cfg, _dirs) = fixture();
+        let mut done = CaskTemp::new(&cfg, "demo");
+        let failed = CaskTemp::new(&cfg, "demo");
+        let (done_path, failed_path) = (done.path().to_path_buf(), failed.path().to_path_buf());
+        write(&done_path.join("envs/x"), "x");
+        write(&failed_path.join("envs/x"), "x");
+        done.complete();
+        drop(done);
+        drop(failed);
+        assert!(!done_path.exists());
+        assert!(failed_path.join("envs/x").is_file());
     }
 }

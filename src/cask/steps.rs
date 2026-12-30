@@ -8,7 +8,6 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 
 use serde_json::{Map, Value};
 
@@ -17,11 +16,16 @@ use crate::error::{Error, Result};
 use crate::output;
 
 use super::config::CaskDirs;
+use super::perms::{self, Sudo, Tool};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Phase {
+    /// `preflight_steps` and `postflight_steps` of an install.
     Install,
+    /// The same steps as the cask is removed: undo their symlinks.
     Uninstall,
+    /// `uninstall_preflight_steps` and `uninstall_postflight_steps`.
+    UninstallSteps,
 }
 
 /// Everything a step can resolve a path or template token against.
@@ -34,7 +38,11 @@ pub struct StepContext<'a> {
     pub arch: String,
     pub staged_path: PathBuf,
     pub caskroom_path: PathBuf,
-    pub verbose: bool,
+    /// `Cask#temp`: a directory of this run's own, shared by the two versions
+    /// of an upgrade.
+    pub temp: PathBuf,
+    /// An upgrade or reinstall is running, so the cask comes back.
+    pub replaced: bool,
 }
 
 /// One normalised step: string keys, no leading colons.
@@ -85,12 +93,12 @@ impl StepContext<'_> {
             "version.major_minor" => Some(version_major_minor(&self.version)),
             "staged_path" => path(&self.staged_path),
             "caskroom_path" => path(&self.caskroom_path),
-            "temp" => path(&self.cfg.temp),
+            "temp" => path(&self.temp),
             "appdir" => path(&self.dirs.appdir),
             "bash_completion" => path(&self.dirs.bash_completion),
             "zsh_completion" => path(&self.dirs.zsh_completion),
             "fish_completion" => path(&self.dirs.fish_completion),
-            "pwsh_completion" => path(&self.cfg.prefix.join("share/pwsh/completions")),
+            "pwsh_completion" => path(&self.dirs.pwsh_completion),
             _ => None,
         }
     }
@@ -131,7 +139,7 @@ impl StepContext<'_> {
     fn root_path(&self, base: &str) -> Result<PathBuf> {
         match base {
             "home" => Ok(self.cfg.home.clone()),
-            "temp" => Ok(self.cfg.temp.clone()),
+            "temp" => Ok(self.temp.clone()),
             "homebrew_prefix" => Ok(self.cfg.prefix.clone()),
             "staged_path" => Ok(self.staged_path.clone()),
             "caskroom_path" => Ok(self.caskroom_path.clone()),
@@ -180,7 +188,7 @@ impl StepContext<'_> {
 
     fn path_spec_exists(&self, spec: &Value) -> bool {
         self.expand_glob(spec)
-            .map(|paths| paths.iter().any(|p| p.exists() || p.is_symlink()))
+            .map(|paths| paths.iter().any(|p| p.exists()))
             .unwrap_or(false)
     }
 }
@@ -190,9 +198,7 @@ fn glob_or_literal(path: &Path) -> Vec<PathBuf> {
     if !text.contains(['?', '*', '[', '{']) {
         return vec![path.to_path_buf()];
     }
-    glob::glob(&text)
-        .map(|paths| paths.flatten().collect())
-        .unwrap_or_else(|_| vec![path.to_path_buf()])
+    super::directives::glob_paths(&text)
 }
 
 /// `DSL.normalise_path_value`: a string, or `{path:, base:}`.
@@ -255,17 +261,73 @@ pub fn version_major_minor(version: &str) -> String {
 
 /// Run every step of a `*_steps` artifact for `phase`.
 pub fn run(ctx: &StepContext<'_>, steps: &[Step], phase: Phase) -> Result<()> {
+    if steps.is_empty() {
+        return Ok(());
+    }
+    make_temp(&ctx.temp)?;
     let mut guard_cache: BTreeMap<String, bool> = BTreeMap::new();
     for step in steps {
-        if phase != Phase::Uninstall && !guards_match(ctx, step, &mut guard_cache) {
+        if phase == Phase::Uninstall {
+            run_uninstall_step(ctx, step)?;
             continue;
         }
-        match phase {
-            Phase::Install => run_install_step(ctx, step)?,
-            Phase::Uninstall => run_uninstall_step(ctx, step)?,
+        let kind = step.get("type").and_then(Value::as_str).unwrap_or_default();
+        // `uninstall_steps`: a cask that comes back keeps its certificate.
+        if phase == Phase::UninstallSteps && ctx.replaced && kind == "delete_keychain_certificate" {
+            continue;
+        }
+        if kind == "move" {
+            // A guard would skip the step that restores a lost backup, and
+            // nothing would say that the user's files are gone.
+            let source = ctx.resolve_path(field(step, "source")?)?;
+            if backup_marker(ctx, &source).is_some_and(|m| m.exists())
+                && !source.exists()
+                && !source.is_symlink()
+            {
+                return Err(Error::user(format!(
+                    "Expected cask backup is missing:\n{}",
+                    source.display()
+                )));
+            }
+        }
+        if guards_match(ctx, step, &mut guard_cache) {
+            run_install_step(ctx, step)?;
         }
     }
     Ok(())
+}
+
+/// `Dir.mktmpdir`: a directory only this user can enter.
+fn make_temp(path: &Path) -> Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    if path.is_dir() {
+        return Ok(());
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::DirBuilder::new().mode(0o700).create(path)?;
+    Ok(())
+}
+
+/// `Runner#temporary_backup_marker`: the file that says something of the
+/// user's was moved to `path` inside the run's temporary directory.
+fn backup_marker(ctx: &StepContext<'_>, path: &Path) -> Option<PathBuf> {
+    use sha2::{Digest, Sha256};
+    if !path.starts_with(&ctx.temp) {
+        return None;
+    }
+    let digest = Sha256::digest(path.as_os_str().as_encoded_bytes());
+    Some(ctx.temp.join(".homebrew-backups").join(hex::encode(digest)))
+}
+
+/// `Runner#sudo_required?` with `include_optional: false`: a step that cannot
+/// run at all without `sudo`.
+pub fn sudo_required(steps: &[Step]) -> bool {
+    steps.iter().any(|step| {
+        flag(step, "sudo")
+            || step.get("type").and_then(Value::as_str) == Some("delete_keychain_certificate")
+    })
 }
 
 fn guards_match(ctx: &StepContext<'_>, step: &Step, cache: &mut BTreeMap<String, bool>) -> bool {
@@ -305,18 +367,9 @@ fn flag(step: &Step, key: &str) -> bool {
 fn needs_sudo(step: &Step, target_dir: &Path) -> bool {
     match step.get("sudo") {
         Some(Value::Bool(true)) => true,
-        Some(Value::String(s)) if s == "if_needed" => !is_writable(target_dir),
+        Some(Value::String(s)) if s == "if_needed" => !perms::is_writable(target_dir),
         _ => false,
     }
-}
-
-fn is_writable(path: &Path) -> bool {
-    // `Pathname#writable?` via `access(2)`.
-    let Ok(c) = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()) else {
-        return false;
-    };
-    // SAFETY: `c` is a valid NUL-terminated path.
-    unsafe { libc::access(c.as_ptr(), libc::W_OK) == 0 }
 }
 
 fn run_install_step(ctx: &StepContext<'_>, step: &Step) -> Result<()> {
@@ -346,15 +399,32 @@ fn run_install_step(ctx: &StepContext<'_>, step: &Step) -> Result<()> {
                 std::fs::create_dir_all(parent)?;
             }
             let destination = destination(&source, &target);
-            let overwrite =
-                !step.contains_key("overwrite") || flag(step, "overwrite") || flag(step, "force");
-            if destination.exists() && !overwrite {
+            let exists = || Error::user(format!("File exists - {}", destination.display()));
+            if step.contains_key("overwrite") {
+                let overwrite = flag(step, "overwrite") || flag(step, "force");
+                if destination.exists() && !overwrite {
+                    return Err(exists());
+                }
+            } else if destination.is_dir() {
+                // `FileUtils.mv` replaces a file but not a directory.
+                return Err(exists());
+            }
+            if !source.exists() && !source.is_symlink() {
                 return Err(Error::user(format!(
-                    "File exists - {}",
-                    destination.display()
+                    "No such file or directory - {}",
+                    source.display()
                 )));
             }
-            super::unpack::move_path(&source, &destination)?;
+            if destination != source {
+                super::unpack::move_path(&source, &destination)?;
+            }
+            if let Some(marker) = backup_marker(ctx, &destination) {
+                std::fs::create_dir_all(marker.parent().unwrap_or(&ctx.temp))?;
+                std::fs::write(marker, "")?;
+            }
+            if let Some(marker) = backup_marker(ctx, &source) {
+                let _ = std::fs::remove_file(marker);
+            }
         }
         "move_children" | "move_contents" => {
             let source = ctx.resolve_path(field(step, "source")?)?;
@@ -390,10 +460,13 @@ fn run_install_step(ctx: &StepContext<'_>, step: &Step) -> Result<()> {
             } else {
                 source
             };
-            if source.is_dir() && destination.exists() && overwrite {
-                super::unpack::remove_path(&destination)?;
+            if source.is_dir() && !flag(step, "recursive") {
+                return Err(Error::user(format!(
+                    "Is a directory - {}",
+                    source.display()
+                )));
             }
-            super::unpack::copy_path(&source, &destination)?;
+            copy_over(&source, &destination)?;
         }
         "remove" => {
             let mut paths: Vec<PathBuf> = Vec::new();
@@ -418,7 +491,7 @@ fn run_install_step(ctx: &StepContext<'_>, step: &Step) -> Result<()> {
             for path in paths {
                 let parent = path.parent().unwrap_or(Path::new("/")).to_path_buf();
                 if needs_sudo(step, &parent) {
-                    sudo_remove(&path)?;
+                    perms::remove(&path)?;
                 } else if flag(step, "recursive") {
                     super::unpack::remove_path(&path)?;
                 } else {
@@ -464,13 +537,26 @@ fn run_install_step(ctx: &StepContext<'_>, step: &Step) -> Result<()> {
             let path = ctx.resolve_path(field(step, "path")?)?;
             let before = ctx.expand_tokens(field(step, "before")?.as_str().unwrap_or_default());
             let after = ctx.expand_tokens(field(step, "after")?.as_str().unwrap_or_default());
-            let text = std::fs::read_to_string(&path)?;
-            let replaced = if flag(step, "first_only") {
-                text.replacen(&before, &after, 1)
-            } else {
-                text.replace(&before, &after)
+            inreplace(step, &path, &before, &after)?;
+        }
+        "link_dir" => {
+            let source = ctx.resolve_path(field(step, "source")?)?;
+            let target = ctx.resolve_path(field(step, "target")?)?;
+            link_tree(&source, &target)?;
+        }
+        "link_children" => {
+            let source = ctx.resolve_path(field(step, "source")?)?;
+            let target = ctx.resolve_path(field(step, "target")?)?;
+            let affix = |key: &str| {
+                ctx.expand_tokens(step.get(key).and_then(Value::as_str).unwrap_or_default())
             };
-            crate::keg::atomic_write(&path, replaced.as_bytes())?;
+            let (prefix, suffix) = (affix("prefix"), affix("suffix"));
+            std::fs::create_dir_all(&target)?;
+            for child in std::fs::read_dir(&source)?.flatten() {
+                let name = child.file_name();
+                let link = target.join(format!("{prefix}{}{suffix}", name.to_string_lossy()));
+                replace_link(&child.path(), &link)?;
+            }
         }
         "run" => run_command_step(ctx, step)?,
         "terminate_process" => terminate_process(ctx, step)?,
@@ -490,22 +576,25 @@ fn run_install_step(ctx: &StepContext<'_>, step: &Step) -> Result<()> {
                     .unwrap_or("u+w")
                     .to_string(),
             );
-            run_tool("chmod", &args, &paths, false)?;
+            Tool::new("/bin/chmod").args(args).args(&paths).run()?;
         }
         "set_ownership" => {
             let paths = existing_paths(ctx, step)?;
             if paths.is_empty() {
                 return Ok(());
             }
+            for path in &paths {
+                perms::check_app_management(path, "change the ownership of")?;
+            }
             output::ohai(&format!(
-                "Changing ownership of paths required by {} with `sudo` (which may request your password)...",
+                "Changing ownership of paths required by {}...",
                 ctx.token
             ));
             let user = step
                 .get("user")
                 .and_then(Value::as_str)
                 .map(str::to_string)
-                .unwrap_or_else(current_user);
+                .unwrap_or_else(perms::current_user);
             let group = step.get("group").and_then(Value::as_str).unwrap_or("staff");
             let mut args: Vec<String> = Vec::new();
             if !flag(step, "non_recursive") {
@@ -513,7 +602,11 @@ fn run_install_step(ctx: &StepContext<'_>, step: &Step) -> Result<()> {
             }
             args.push("--".to_string());
             args.push(format!("{user}:{group}"));
-            run_tool("chown", &args, &paths, true)?;
+            Tool::new("/usr/sbin/chown")
+                .args(args)
+                .args(&paths)
+                .sudo(Sudo::IfNeeded)
+                .run()?;
         }
         "warn" => {
             output::opoo(&ctx.expand_tokens(field(step, "message")?.as_str().unwrap_or_default()));
@@ -546,7 +639,7 @@ fn run_uninstall_step(ctx: &StepContext<'_>, step: &Step) -> Result<()> {
     }
     let parent = target.parent().unwrap_or(Path::new("/")).to_path_buf();
     if needs_sudo(step, &parent) {
-        sudo_remove(&target)?;
+        perms::remove(&target)?;
     } else {
         let _ = std::fs::remove_file(&target);
     }
@@ -586,13 +679,127 @@ fn destination(source: &Path, target: &Path) -> PathBuf {
 fn existing_paths(ctx: &StepContext<'_>, step: &Step) -> Result<Vec<PathBuf>> {
     let mut out = Vec::new();
     for spec in field(step, "paths")?.as_array().unwrap_or(&vec![]) {
-        out.extend(
-            ctx.expand_glob(spec)?
-                .into_iter()
-                .filter(|p| p.exists() || p.is_symlink()),
-        );
+        out.extend(ctx.expand_glob(spec)?.into_iter().filter(|p| p.exists()));
     }
     Ok(out)
+}
+
+/// `FileUtils.cp_r(source, target, remove_destination: true)`: files and
+/// symlinks are replaced, directories are merged into what is there.
+fn copy_over(source: &Path, destination: &Path) -> Result<()> {
+    if destination.is_symlink() || destination.is_file() {
+        std::fs::remove_file(destination)?;
+    }
+    if source.is_symlink() || !source.is_dir() {
+        return super::unpack::copy_path(source, destination);
+    }
+    std::fs::create_dir_all(destination)?;
+    for entry in std::fs::read_dir(source)?.flatten() {
+        copy_over(&entry.path(), &destination.join(entry.file_name()))?;
+    }
+    Ok(())
+}
+
+/// The `link_dir` step: mirror the directories of `source` under `target` and
+/// link its files.
+fn link_tree(source: &Path, target: &Path) -> Result<()> {
+    for entry in walkdir::WalkDir::new(source).follow_links(false) {
+        let entry = entry.map_err(|e| Error::user(e.to_string()))?;
+        let relative = entry.path().strip_prefix(source).unwrap_or(Path::new(""));
+        let link = if relative.as_os_str().is_empty() {
+            target.to_path_buf()
+        } else {
+            target.join(relative)
+        };
+        if entry.file_name() == ".DS_Store" || (link.is_dir() && !link.is_symlink()) {
+            continue;
+        }
+        if entry.file_type().is_dir() {
+            if link.is_symlink() || link.exists() {
+                std::fs::remove_file(&link)?;
+            }
+            std::fs::create_dir_all(&link)?;
+        } else {
+            replace_link(entry.path(), &link)?;
+        }
+    }
+    Ok(())
+}
+
+/// `Pathname#install_symlink`: a relative symlink, replacing what is there.
+fn replace_link(source: &Path, link: &Path) -> Result<()> {
+    if link.is_symlink() || link.exists() {
+        std::fs::remove_file(link)?;
+    }
+    crate::keg::make_relative_symlink(link, source)?;
+    Ok(())
+}
+
+/// `Utils::Inreplace.inreplace`: replacing nothing is an error, because it
+/// means the file is not the one the cask was written for.
+fn inreplace(step: &Step, path: &Path, before: &str, after: &str) -> Result<()> {
+    let text = std::fs::read_to_string(path)?;
+    let first_only = flag(step, "first_only");
+    let replaced = if flag(step, "regexp") {
+        let options = step
+            .get("regexp_options")
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+        let regex = regex::RegexBuilder::new(before)
+            // `^` and `$` always match at line ends in Ruby.
+            .multi_line(true)
+            .case_insensitive(options & 1 != 0)
+            .ignore_whitespace(options & 2 != 0)
+            .dot_matches_new_line(options & 4 != 0)
+            .build()
+            .map_err(|e| Error::user(format!("invalid install step pattern: {e}")))?;
+        regex
+            .replacen(
+                &text,
+                usize::from(first_only),
+                |captures: &regex::Captures<'_>| ruby_replacement(after, captures),
+            )
+            .into_owned()
+    } else if first_only {
+        text.replacen(before, after, 1)
+    } else {
+        text.replace(before, after)
+    };
+    if replaced == text && !flag(step, "skip_audit") {
+        return Err(Error::user(format!(
+            "inreplace failed\n{}:\n  expected replacement of {before:?} with {after:?}",
+            path.display()
+        )));
+    }
+    crate::keg::atomic_write(path, replaced.as_bytes())?;
+    Ok(())
+}
+
+/// The replacement string of `String#gsub`: `\\1` is a group, `\\0` and `\\&`
+/// the whole match, and `\\\\` a backslash.
+fn ruby_replacement(after: &str, captures: &regex::Captures<'_>) -> String {
+    let mut out = String::new();
+    let mut chars = after.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some(d) if d.is_ascii_digit() => {
+                let group = d.to_digit(10).unwrap_or(0) as usize;
+                out.push_str(captures.get(group).map_or("", |m| m.as_str()));
+            }
+            Some('&') => out.push_str(captures.get(0).map_or("", |m| m.as_str())),
+            Some('\\') => out.push('\\'),
+            Some(other) => {
+                out.push('\\');
+                out.push(other);
+            }
+            None => out.push('\\'),
+        }
+    }
+    out
 }
 
 fn create_symlink(source: &str, target: &Path, step: &Step) -> Result<()> {
@@ -607,7 +814,11 @@ fn create_symlink(source: &str, target: &Path, step: &Step) -> Result<()> {
         }
         args.push(source.to_string());
         args.push(target.to_string_lossy().into_owned());
-        return run_tool("/bin/ln", &args, &[], true);
+        return Tool::new("/bin/ln")
+            .args(args)
+            .sudo(Sudo::Yes)
+            .run()
+            .map(drop);
     }
     if flag(step, "force") {
         let _ = std::fs::remove_file(target);
@@ -636,48 +847,43 @@ fn run_command_step(ctx: &StepContext<'_>, step: &Step) -> Result<()> {
         })
         .unwrap_or_default();
 
-    let sudo = step.get("sudo") == Some(&Value::Bool(true));
-    let mut cmd = if sudo {
-        let mut c = Command::new("/usr/bin/sudo");
-        c.arg("-E").arg("--").arg(&program);
-        c
-    } else {
-        Command::new(&program)
-    };
-    cmd.args(&args);
-
-    if let Some(env) = step.get("env").and_then(Value::as_object) {
-        for (key, value) in env {
-            cmd.env(key, ctx.expand_tokens(value.as_str().unwrap_or_default()));
-        }
+    let mut tool = Tool::new(program).args(args);
+    if flag(step, "sudo") {
+        tool = tool.sudo(Sudo::Yes);
+    }
+    for (key, value) in step
+        .get("env")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+    {
+        let value = match value {
+            Value::String(s) => s.clone(),
+            other => other.to_string(),
+        };
+        tool = tool.env(key, &ctx.expand_tokens(&value));
     }
     if let Some(chdir) = step.get("chdir") {
-        cmd.current_dir(ctx.resolve_path(chdir)?);
+        tool = tool.dir(ctx.resolve_path(chdir)?);
     }
     if let Some(stdin_path) = step.get("stdin_path") {
-        let path = ctx.resolve_path(stdin_path)?;
-        cmd.stdin(Stdio::from(std::fs::File::open(path)?));
+        tool = tool.input(std::fs::read(ctx.resolve_path(stdin_path)?)?);
+    }
+    if flag(step, "suppress_stderr") {
+        tool = tool.quiet();
+    }
+    let output = if flag(step, "allow_failure") {
+        tool.output()?
     } else {
-        cmd.stdin(Stdio::null());
+        tool.run()?
+    };
+    if flag(step, "print_stdout") {
+        print!("{}", String::from_utf8_lossy(&output.stdout));
     }
-
-    let capture_stdout = step.contains_key("stdout_path");
-    if capture_stdout || !flag(step, "print_stdout") {
-        cmd.stdout(Stdio::piped());
-    }
-    if step.get("suppress_stderr") != Some(&Value::Bool(false)) && !ctx.verbose {
-        cmd.stderr(Stdio::null());
-    }
-
-    let output = cmd.output()?;
-    if !output.status.success() && !flag(step, "allow_failure") {
-        return Err(Error::user(format!(
-            "Failure while executing; `{program}` exited with {}.",
-            output.status.code().unwrap_or(-1)
-        )));
-    }
-    if capture_stdout && output.status.success() {
-        let path = ctx.resolve_path(field(step, "stdout_path")?)?;
+    if let Some(stdout_path) = step.get("stdout_path")
+        && output.status.success()
+    {
+        let path = ctx.resolve_path(stdout_path)?;
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -698,44 +904,43 @@ fn terminate_process(ctx: &StepContext<'_>, step: &Step) -> Result<()> {
     } else {
         ("/usr/bin/killall", vec![name])
     };
-    let sudo = step.get("sudo") == Some(&Value::Bool(true));
-    let attempts = step
-        .get("attempts")
-        .and_then(Value::as_u64)
-        .unwrap_or(1)
-        .max(1);
-
-    for attempt in 0..attempts {
-        if run_tool(program, &args, &[], sudo).is_ok() {
+    let mut tool = Tool::new(program).args(args).show_stdout();
+    if flag(step, "sudo") {
+        tool = tool.sudo(Sudo::Yes);
+    }
+    let mut attempts = step.get("attempts").and_then(Value::as_u64).unwrap_or(1);
+    loop {
+        let Err(error) = tool.run() else {
             return Ok(());
-        }
-        if attempt + 1 < attempts {
+        };
+        attempts = attempts.saturating_sub(1);
+        if attempts > 0 {
             std::thread::sleep(std::time::Duration::from_secs(1));
+            continue;
         }
+        if let Some(message) = step.get("failure_message").and_then(Value::as_str) {
+            output::opoo(&ctx.expand_tokens(message));
+        }
+        return if flag(step, "must_succeed") {
+            Err(error)
+        } else {
+            Ok(())
+        };
     }
-    if let Some(message) = step.get("failure_message").and_then(Value::as_str) {
-        output::opoo(&ctx.expand_tokens(message));
-    }
-    if flag(step, "must_succeed") {
-        return Err(Error::user(format!(
-            "Failed to terminate process {program}"
-        )));
-    }
-    Ok(())
 }
 
 fn delete_keychain_certificate(ctx: &StepContext<'_>, step: &Step) -> Result<()> {
-    let name = ctx.expand_tokens(field(step, "name")?.as_str().unwrap_or_default());
+    let name = field(step, "name")?.as_str().unwrap_or_default();
     let mut wanted: Option<String> = None;
     if let Some(spec) = step.get("matching_certificate") {
         let certificate = ctx.resolve_path(spec)?;
         if !certificate.exists() {
             return Ok(());
         }
-        let out = Command::new("/usr/bin/openssl")
+        let out = Tool::new("/usr/bin/openssl")
             .args(["x509", "-fingerprint", "-sha256", "-noout", "-in"])
-            .arg(&certificate)
-            .output()?;
+            .args([&certificate])
+            .run()?;
         let text = String::from_utf8_lossy(&out.stdout);
         let hash = text
             .lines()
@@ -749,18 +954,13 @@ fn delete_keychain_certificate(ctx: &StepContext<'_>, step: &Step) -> Result<()>
         wanted = Some(hash);
     }
 
-    let listed = Command::new("/usr/bin/sudo")
-        .args([
-            "-E",
-            "--",
-            "/usr/bin/security",
-            "find-certificate",
-            "-a",
-            "-c",
-        ])
-        .arg(&name)
-        .arg("-Z")
-        .output()?;
+    let security = |args: &[&str]| {
+        Tool::new("/usr/bin/security")
+            .args(args)
+            .sudo(Sudo::Yes)
+            .run()
+    };
+    let listed = security(&["find-certificate", "-a", "-c", name, "-Z"])?;
     let hashes: Vec<String> = String::from_utf8_lossy(&listed.stdout)
         .lines()
         .filter_map(|line| line.strip_prefix("SHA-256 hash:"))
@@ -771,55 +971,17 @@ fn delete_keychain_certificate(ctx: &StepContext<'_>, step: &Step) -> Result<()>
         if wanted.as_ref().is_some_and(|w| *w != hash) {
             continue;
         }
-        run_tool(
-            "/usr/bin/security",
-            &["delete-certificate".to_string(), "-Z".to_string(), hash],
-            &[],
-            true,
-        )?;
+        security(&["delete-certificate", "-Z", &hash])?;
     }
     Ok(())
-}
-
-fn current_user() -> String {
-    std::env::var("USER").unwrap_or_else(|_| "root".to_string())
-}
-
-fn sudo_remove(path: &Path) -> Result<()> {
-    let recursive = path.is_dir() && !path.is_symlink();
-    let mut args = vec![];
-    if recursive {
-        args.push("-R".to_string());
-    }
-    args.push("-f".to_string());
-    args.push("--".to_string());
-    run_tool(
-        "/bin/rm",
-        &args,
-        std::slice::from_ref(&path.to_path_buf()),
-        true,
-    )
 }
 
 /// Run `program` with `args` followed by `paths`, optionally under `sudo`.
+/// Shared with the formula runner in `crate::ops::steps`.
 pub fn run_tool(program: &str, args: &[String], paths: &[PathBuf], sudo: bool) -> Result<()> {
-    let mut cmd = if sudo {
-        let mut c = Command::new("/usr/bin/sudo");
-        c.arg("-E").arg("--").arg(program);
-        c
-    } else {
-        Command::new(program)
-    };
-    cmd.args(args).args(paths);
-    cmd.stdin(Stdio::null());
-    let status = cmd.status()?;
-    if !status.success() {
-        return Err(Error::user(format!(
-            "Failure while executing; `{program}` exited with {}.",
-            status.code().unwrap_or(-1)
-        )));
-    }
-    Ok(())
+    let tool = Tool::new(program).args(args).args(paths).show_stdout();
+    let tool = if sudo { tool.sudo(Sudo::Yes) } else { tool };
+    tool.run().map(drop)
 }
 
 #[cfg(test)]
@@ -836,7 +998,8 @@ mod tests {
             arch: "arm64".into(),
             caskroom_path: staged.parent().unwrap_or(Path::new("/")).to_path_buf(),
             staged_path: staged,
-            verbose: false,
+            temp: cfg.temp.join("cask-demo-test"),
+            replaced: false,
         }
     }
 
@@ -941,5 +1104,215 @@ mod tests {
         assert_eq!(version_major_minor("1.2.3"), "1.2");
         assert_eq!(version_major_minor("2025.0308"), "2025.0308");
         assert_eq!(version_major("v3"), "3");
+    }
+
+    fn run_steps(
+        cfg: &Config,
+        dirs: &CaskDirs,
+        staged: &Path,
+        phase: Phase,
+        json: Value,
+    ) -> Result<()> {
+        let ctx = context(cfg, dirs, staged.to_path_buf());
+        run(
+            &ctx,
+            &steps_from_args(&[serde_json::json!({":steps": [json]})]),
+            phase,
+        )
+    }
+
+    fn sandbox() -> (tempfile::TempDir, Config, CaskDirs, PathBuf) {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = crate::cask::tests_support::config(tmp.path());
+        let dirs = CaskDirs::resolve(&cfg, &[]);
+        let staged = cfg.caskroom().join("demo/1.2.3");
+        std::fs::create_dir_all(&staged).unwrap();
+        (tmp, cfg, dirs, staged)
+    }
+
+    fn write(path: &Path, text: &str) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+
+    #[test]
+    fn inreplace_takes_ruby_regexps() {
+        let (_tmp, cfg, dirs, staged) = sandbox();
+        let file = staged.join("run.sh");
+        let go = |options: Value| {
+            let mut step = serde_json::json!({
+                ":type": "inreplace", ":path": {":base": "staged_path", ":path": "run.sh"}
+            });
+            step.as_object_mut()
+                .unwrap()
+                .extend(options.as_object().unwrap().clone());
+            run_steps(&cfg, &dirs, &staged, Phase::Install, step)
+        };
+        write(&file, "a='`dirname \"$0\"`/../bin'\nb=1 b=2\n");
+        go(serde_json::json!({
+            ":before": "'`dirname \"\\$0\"`.*?/bin'", ":after": "'/opt/j/bin'", ":regexp": true
+        }))
+        .unwrap();
+        go(serde_json::json!({
+            ":before": "b=(\\d)", ":after": "<\\1>", ":regexp": true, ":first_only": true
+        }))
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "a='/opt/j/bin'\n<1> b=2\n"
+        );
+        // Replacing nothing means the file is not the expected one.
+        let missing = serde_json::json!({":before": "absent", ":after": "x"});
+        let error = go(missing.clone()).unwrap_err().to_string();
+        assert!(error.starts_with("inreplace failed"), "{error}");
+        let mut tolerated = missing;
+        tolerated[":skip_audit"] = Value::Bool(true);
+        go(tolerated).unwrap();
+    }
+
+    #[test]
+    fn links_directories_and_children() {
+        let (_tmp, cfg, dirs, staged) = sandbox();
+        write(&staged.join("src/sub/a"), "a");
+        write(&staged.join("src/.DS_Store"), "x");
+        write(&staged.join("bin/tool"), "t");
+        let target = cfg.prefix.join("lib/demo");
+        write(&target.join("sub/kept"), "k");
+        run_steps(
+            &cfg,
+            &dirs,
+            &staged,
+            Phase::Install,
+            serde_json::json!({
+                ":type": "link_dir",
+                ":source": {":base": "staged_path", ":path": "src"},
+                ":target": {":base": "homebrew_prefix", ":path": "lib/demo"}
+            }),
+        )
+        .unwrap();
+        let link = target.join("sub/a");
+        assert!(std::fs::read_link(&link).unwrap().is_relative());
+        assert_eq!(std::fs::read_to_string(&link).unwrap(), "a");
+        assert!(target.join("sub/kept").is_file());
+        assert!(!target.join(".DS_Store").is_symlink());
+
+        run_steps(
+            &cfg,
+            &dirs,
+            &staged,
+            Phase::Install,
+            serde_json::json!({
+                ":type": "link_children", ":prefix": "x-", ":suffix": "-y",
+                ":source": {":base": "staged_path", ":path": "bin"},
+                ":target": {":base": "homebrew_prefix", ":path": "bin"}
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(cfg.prefix.join("bin/x-tool-y")).unwrap(),
+            "t"
+        );
+    }
+
+    /// What `miniconda` does across an upgrade: the environments are parked in
+    /// the run's temporary directory and must never be lost silently.
+    #[test]
+    fn a_lost_backup_is_an_error() {
+        let (_tmp, cfg, dirs, staged) = sandbox();
+        let envs = staged.join("envs");
+        write(&envs.join("mine"), "1");
+        let step = |from: &str, to: &str| {
+            serde_json::json!({
+                ":type": "move",
+                ":source": {":base": from, ":path": "envs"},
+                ":target": {":base": to, ":path": "envs"},
+                ":guards": [{":condition": "if_exists", ":base": from, ":path": "envs"}]
+            })
+        };
+        let out = step("staged_path", "temp");
+        let back = step("temp", "staged_path");
+        let go = |json: &Value| run_steps(&cfg, &dirs, &staged, Phase::Install, json.clone());
+        go(&out).unwrap();
+        assert!(!envs.exists());
+        go(&back).unwrap();
+        assert!(envs.join("mine").is_file());
+        // Restored, so there is nothing to miss any more.
+        go(&back).unwrap();
+
+        go(&out).unwrap();
+        let ctx = context(&cfg, &dirs, staged.clone());
+        std::fs::remove_dir_all(ctx.temp.join("envs")).unwrap();
+        let error = go(&back).unwrap_err().to_string();
+        assert!(
+            error.starts_with("Expected cask backup is missing:\n"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn move_does_not_overwrite_unless_told_to() {
+        let (_tmp, cfg, dirs, staged) = sandbox();
+        write(&staged.join("new"), "new");
+        write(&staged.join("old"), "old");
+        let go = |overwrite: bool| {
+            run_steps(
+                &cfg,
+                &dirs,
+                &staged,
+                Phase::Install,
+                serde_json::json!({
+                    ":type": "move", ":overwrite": overwrite,
+                    ":source": {":base": "staged_path", ":path": "new"},
+                    ":target": {":base": "staged_path", ":path": "old"}
+                }),
+            )
+        };
+        assert!(
+            go(false)
+                .unwrap_err()
+                .to_string()
+                .starts_with("File exists")
+        );
+        assert_eq!(std::fs::read_to_string(staged.join("old")).unwrap(), "old");
+        go(true).unwrap();
+        assert_eq!(std::fs::read_to_string(staged.join("old")).unwrap(), "new");
+    }
+
+    #[test]
+    fn copy_replaces_a_symlink_instead_of_following_it() {
+        let (tmp, cfg, dirs, staged) = sandbox();
+        let outside = tmp.path().join("outside");
+        write(&outside, "keep");
+        write(&staged.join("new"), "new");
+        std::os::unix::fs::symlink(&outside, staged.join("link")).unwrap();
+        run_steps(
+            &cfg,
+            &dirs,
+            &staged,
+            Phase::Install,
+            serde_json::json!({
+                ":type": "copy",
+                ":source": {":base": "staged_path", ":path": "new"},
+                ":target": {":base": "staged_path", ":path": "link"}
+            }),
+        )
+        .unwrap();
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "keep");
+        assert_eq!(std::fs::read_to_string(staged.join("link")).unwrap(), "new");
+    }
+
+    #[test]
+    fn a_cask_that_comes_back_keeps_its_certificate() {
+        let (_tmp, cfg, dirs, staged) = sandbox();
+        let steps = steps_from_args(&[serde_json::json!({
+            ":steps": [{":type": "delete_keychain_certificate", ":name": "Demo CA"}]
+        })]);
+        let mut ctx = context(&cfg, &dirs, staged);
+        ctx.replaced = true;
+        run(&ctx, &steps, Phase::UninstallSteps).unwrap();
+        // Without `sudo` a real uninstall cannot remove it.
+        ctx.replaced = false;
+        assert!(run(&ctx, &steps, Phase::UninstallSteps).is_err());
+        assert!(sudo_required(&steps));
     }
 }
