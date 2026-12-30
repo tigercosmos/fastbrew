@@ -1,6 +1,7 @@
 //! Installed kegs: discovery, receipts, linking, records and locks
 //! (`docs/COMPAT.md` 3 and 5).
 
+pub mod installed;
 pub mod link;
 pub mod lock;
 
@@ -34,6 +35,51 @@ impl Keg {
 
     pub fn receipt(&self) -> Result<FormulaReceipt> {
         Ok(FormulaReceipt::read(&self.receipt_path())?)
+    }
+
+    /// Whether the keg has an install receipt at all.
+    pub fn has_receipt(&self) -> bool {
+        self.receipt_path().is_file()
+    }
+
+    /// `Keg#version_scheme`: 0 without a receipt.
+    pub fn version_scheme(&self) -> u32 {
+        self.receipt()
+            .ok()
+            .and_then(|r| r.source.versions)
+            .map_or(0, |v| v.version_scheme)
+    }
+
+    /// Order by `Keg#scheme_and_version`.
+    pub fn cmp_scheme_and_version(&self, other: &Keg) -> std::cmp::Ordering {
+        self.version_scheme()
+            .cmp(&other.version_scheme())
+            .then_with(|| self.version.cmp(&other.version))
+    }
+
+    /// `Tab#installed_as_dependency?`: the receipt says the keg was not
+    /// installed on request. A keg whose receipt is missing or leaves
+    /// `installed_on_request` out is not known to be a dependency.
+    pub fn installed_as_dependency(&self) -> bool {
+        std::fs::read_to_string(self.receipt_path())
+            .ok()
+            .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+            .and_then(|receipt| receipt.get("installed_on_request")?.as_bool())
+            == Some(false)
+    }
+
+    /// `Keg#keepme_refs`: the paths listed in `.keepme` that still exist.
+    pub fn keepme_refs(&self) -> Vec<String> {
+        use std::os::unix::ffi::OsStrExt;
+
+        let Ok(text) = std::fs::read(self.path.join(".keepme")) else {
+            return vec![];
+        };
+        text.split(|b| *b == b'\n')
+            .map(|line| Path::new(std::ffi::OsStr::from_bytes(line.trim_ascii())))
+            .filter(|path| !path.as_os_str().is_empty() && path.exists())
+            .map(|path| path.display().to_string())
+            .collect()
     }
 
     /// Whether `opt/<name>` points at this keg.
@@ -136,11 +182,17 @@ pub fn installed_kegs(cfg: &Config, name: &str) -> Vec<Keg> {
     kegs
 }
 
-/// Highest-versioned installed keg.
+/// Newest installed keg (`Keg#scheme_and_version`).
 pub fn latest_keg(cfg: &Config, name: &str) -> Option<Keg> {
-    installed_kegs(cfg, name)
-        .into_iter()
-        .max_by(|a, b| a.version.cmp(&b.version))
+    newest(installed_kegs(cfg, name))
+}
+
+/// The receipts only matter, and are only read, when there is a choice.
+fn newest(mut kegs: Vec<Keg>) -> Option<Keg> {
+    if kegs.len() < 2 {
+        return kegs.pop();
+    }
+    kegs.into_iter().max_by(Keg::cmp_scheme_and_version)
 }
 
 /// Names of all racks in the Cellar that contain at least one keg, sorted.
@@ -152,7 +204,8 @@ pub fn installed_formula_names(cfg: &Config) -> Vec<String> {
         .flatten()
         .filter_map(|e| {
             let name = e.file_name().to_str()?.to_string();
-            if name.starts_with('.') || !e.path().is_dir() {
+            // `Formula.racks`: a symlinked rack is another name of a real one.
+            if name.starts_with('.') || e.path().is_symlink() || !e.path().is_dir() {
                 return None;
             }
             let has_keg = std::fs::read_dir(e.path())
@@ -192,16 +245,12 @@ pub fn default_keg(cfg: &Config, name: &str) -> Option<Keg> {
     {
         return Some(keg);
     }
-    let kegs = installed_kegs(cfg, name);
-    if kegs.len() == 1 {
-        return kegs.into_iter().next();
-    }
-    kegs.into_iter().max_by(|a, b| a.version.cmp(&b.version))
+    newest(installed_kegs(cfg, name))
 }
 
 /// The keg a prefix record (`opt/<name>`, `var/homebrew/linked/<name>`) points
 /// at, or `None` when it is absent, broken or points outside the Cellar.
-fn keg_at_record(cfg: &Config, record: &std::path::Path) -> Option<Keg> {
+pub fn keg_at_record(cfg: &Config, record: &std::path::Path) -> Option<Keg> {
     if !record.is_symlink() {
         return None;
     }

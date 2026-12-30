@@ -151,6 +151,17 @@ fn ambiguous(name: &str, taps: &[String]) -> Error {
 }
 
 pub fn resolve_formula(cfg: &Config, index: &Index, reference: &str) -> Result<FormulaEntry> {
+    find_formula(cfg, index, reference, true)
+}
+
+/// [`resolve_formula`], optionally without its last resort of describing a
+/// formula by the keg it left behind (`FromKegLoader`).
+fn find_formula(
+    cfg: &Config,
+    index: &Index,
+    reference: &str,
+    from_keg: bool,
+) -> Result<FormulaEntry> {
     let mut name = reference.to_string();
     if let Some((tap, bare)) = split_tap_ref(reference) {
         if tap != "homebrew/core" {
@@ -224,6 +235,14 @@ pub fn resolve_formula(cfg: &Config, index: &Index, reference: &str) -> Result<F
             "Formula {name} was migrated to the {tap_name} tap.\nIf you trust this tap, tap it explicitly and then try again:\n  brew tap {tap_name}"
         )));
     }
+    if !from_keg {
+        return Err(Error::Unavailable {
+            name: reference.to_string(),
+            kind: PackageKind::Formula,
+            suggestions: vec![],
+            dependent: None,
+        });
+    }
     if let Some(entry) = formula_from_installed_keg(cfg, &name) {
         return Ok(entry);
     }
@@ -247,6 +266,74 @@ pub fn resolve_installed(cfg: &Config, index: &Index, name: &str) -> Result<Form
         return Ok(entry);
     }
     resolve_formula(cfg, index, name)
+}
+
+/// `Formulary.from_rack`: the current definition of the formula in rack `name`,
+/// and whether its linked keg was built from HEAD (`Tab#spec`).
+///
+/// The tap comes from the receipt of the linked keg. A formula that tap no
+/// longer has is looked up by its bare name, and as a last resort described by
+/// the copy its keg keeps in `.brew`, unless `from_cache` is set. A tap
+/// formula fastbrew cannot read is an error, never a namesake from another
+/// tap: `cleanup` and `autoremove` delete kegs on the strength of this.
+///
+/// Without a keg in the rack this is a plain lookup.
+pub fn resolve_rack(
+    cfg: &Config,
+    index: &Index,
+    name: &str,
+    from_cache: bool,
+) -> Result<(FormulaEntry, bool)> {
+    let Some(keg) = crate::keg::installed::rack_keg(cfg, name) else {
+        return find_formula(cfg, index, name, false).map(|f| (f, false));
+    };
+    let receipt = keg.receipt().unwrap_or_default();
+    let head = receipt.source.spec.as_deref() == Some("head");
+    if let Some(tap) = receipt.tap() {
+        match find_formula(cfg, index, &format!("{tap}/{name}"), false) {
+            Err(Error::NeedsDelegation { reason }) => {
+                return Err(Error::NeedsDelegation { reason });
+            }
+            Err(_) => {}
+            Ok(entry) => return Ok((entry, head)),
+        }
+    }
+    match find_formula(cfg, index, name, false) {
+        Err(Error::NeedsDelegation { reason }) => Err(Error::NeedsDelegation { reason }),
+        Err(e) => {
+            let own_copy = keg.path.join(".brew").join(format!("{name}.rb"));
+            if from_cache || !own_copy.is_file() {
+                return Err(e);
+            }
+            Ok((entry_from_keg(&keg), head))
+        }
+        Ok(entry) => Ok((entry, head)),
+    }
+}
+
+/// Whether `keg`, found under one of `entry`'s names, was installed as that
+/// formula (`Tab#other_tap_name` returning nothing).
+///
+/// Two taps may use one name, and a rack holds whichever came first. A tap that
+/// no longer provides the formula leaves its kegs to homebrew/core's.
+pub fn keg_belongs_to(
+    cfg: &Config,
+    index: &Index,
+    keg: &crate::keg::Keg,
+    entry: &FormulaEntry,
+) -> bool {
+    let Some(tap) = keg.receipt().ok().and_then(|r| r.source.tap) else {
+        return true;
+    };
+    if entry.tap.is_empty() || tap == entry.tap {
+        return true;
+    }
+    let owned = |tap: &str| find_formula(cfg, index, &format!("{tap}/{}", keg.name), false);
+    match owned(&tap) {
+        Err(Error::NeedsDelegation { .. }) => false,
+        Err(_) => owned("homebrew/core").map_or(true, |o| o.full_name() == entry.full_name()),
+        Ok(owner) => owner.full_name() == entry.full_name(),
+    }
 }
 
 /// `Homebrew::Install.install_formula?`'s tap check, for every command that
@@ -451,12 +538,15 @@ fn tap_cask(cfg: &Config, reference: &str, tap_name: &str, token: &str) -> Resul
 
 /// Build a minimal entry for a formula that is installed but no longer in the
 /// API, using only what the receipt and the keg directory name know.
-fn formula_from_installed_keg(cfg: &Config, name: &str) -> Option<FormulaEntry> {
-    let keg = crate::keg::latest_keg(cfg, name)?;
+pub fn formula_from_installed_keg(cfg: &Config, name: &str) -> Option<FormulaEntry> {
+    crate::keg::latest_keg(cfg, name).map(|keg| entry_from_keg(&keg))
+}
+
+fn entry_from_keg(keg: &crate::keg::Keg) -> FormulaEntry {
     let receipt = keg.receipt().ok();
     let pkg_version = PkgVersion::parse(&keg.version.to_string());
     let mut entry = FormulaEntry {
-        name: name.to_string(),
+        name: keg.name.clone(),
         tap: receipt
             .as_ref()
             .and_then(|r| r.tap().map(str::to_string))
@@ -470,7 +560,7 @@ fn formula_from_installed_keg(cfg: &Config, name: &str) -> Option<FormulaEntry> 
     {
         entry.version_scheme = versions.version_scheme;
     }
-    Some(entry)
+    entry
 }
 
 /// Build a minimal cask entry from an installed Caskroom directory.

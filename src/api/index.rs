@@ -217,6 +217,20 @@ impl Index {
         Self::build(cfg, tag, &source, &fp)
     }
 
+    /// An index of a payload that was never downloaded, for tests: no network
+    /// and no signature.
+    #[doc(hidden)]
+    pub fn for_test(cfg: &Config, payload: &serde_json::Value) -> Index {
+        let fp = SourceFingerprint {
+            size: 0,
+            mtime_ns: 0,
+        };
+        let path = cfg.cache_fastbrew().join("index/for-test.idx");
+        let encoded = encode_payload(&payload.to_string(), &fp).expect("payload encodes");
+        crate::keg::atomic_write(&path, &encoded).expect("index is written");
+        Self::open(&path, &fp).expect("index opens")
+    }
+
     fn open(path: &Path, expect: &SourceFingerprint) -> Result<Index> {
         let file = std::fs::File::open(path)?;
         // SAFETY: the index file is written atomically and only replaced by a

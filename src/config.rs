@@ -279,6 +279,25 @@ impl Config {
         }
     }
 
+    /// `HOMEBREW_NO_AUTOREMOVE`: `uninstall` and `cleanup` keep dependencies
+    /// nothing needs any more.
+    pub fn no_autoremove(&self) -> bool {
+        env_flag("HOMEBREW_NO_AUTOREMOVE")
+    }
+
+    /// `HOMEBREW_NO_CLEANUP_FORMULAE`: formulae `cleanup` and `autoremove`
+    /// leave alone, by name or alias.
+    pub fn no_cleanup_formulae(&self) -> Vec<String> {
+        env_string("HOMEBREW_NO_CLEANUP_FORMULAE")
+            .map(|v| v.split(',').map(str::to_string).collect())
+            .unwrap_or_default()
+    }
+
+    /// `HOMEBREW_CLEANUP_PERIODIC_FULL_DAYS` (30 by default).
+    pub fn cleanup_periodic_full_days(&self) -> u64 {
+        env_u64("HOMEBREW_CLEANUP_PERIODIC_FULL_DAYS").unwrap_or(30)
+    }
+
     /// Replace Homebrew's API placeholders in a string.
     pub fn expand_placeholders(&self, s: &str) -> String {
         s.replace("$HOMEBREW_PREFIX", &self.prefix.to_string_lossy())
@@ -298,7 +317,8 @@ fn env_path(key: &str) -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-fn env_flag(key: &str) -> bool {
+/// A boolean `HOMEBREW_*` variable: set and not empty.
+pub fn env_flag(key: &str) -> bool {
     env::var_os(key).is_some_and(|v| !v.is_empty())
 }
 

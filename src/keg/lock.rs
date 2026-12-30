@@ -15,8 +15,10 @@
 //! `$PREFIX/var/homebrew/locks`.
 
 use std::fs::{File, OpenOptions};
+use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use crate::config::Config;
 use crate::error::{Error, Result};
@@ -45,6 +47,51 @@ pub fn lock_cask(cfg: &Config, token: &str) -> Result<Lock> {
     lock(cfg, token, "cask", &cfg.caskroom().join(token))
 }
 
+/// `DownloadLock`: `$PREFIX/var/homebrew/locks/<file name>.download.lock`,
+/// guarding the file a download is written to.
+pub fn lock_download(cfg: &Config, path: &Path) -> Result<Lock> {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    lock(cfg, &name, "download", path)
+}
+
+/// `DownloadLock::MAX_WAIT_SECONDS`.
+const DOWNLOAD_MAX_WAIT: Duration = Duration::from_secs(180);
+
+/// `DownloadLock#lock_or_wait`: another process fetching the same file is
+/// worth waiting for, since its download can be used afterwards.
+pub fn lock_download_or_wait(cfg: &Config, path: &Path, quiet: bool) -> Result<Lock> {
+    wait_for_download_lock(cfg, path, quiet, DOWNLOAD_MAX_WAIT)
+}
+
+fn wait_for_download_lock(
+    cfg: &Config,
+    path: &Path,
+    quiet: bool,
+    max_wait: Duration,
+) -> Result<Lock> {
+    let mut waiting_since: Option<Instant> = None;
+    loop {
+        match lock_download(cfg, path) {
+            Err(Error::User(message)) => {
+                let since = *waiting_since.get_or_insert_with(|| {
+                    if !quiet {
+                        crate::output::opoo(&format!(
+                            "Waiting for another Homebrew process to finish downloading {}...",
+                            path.display()
+                        ));
+                    }
+                    Instant::now()
+                });
+                if since.elapsed() >= max_wait {
+                    return Err(Error::User(message));
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            other => return other,
+        }
+    }
+}
+
 fn lock(cfg: &Config, name: &str, kind: &str, locked_path: &Path) -> Result<Lock> {
     let dir = cfg.locks_dir();
     std::fs::create_dir_all(&dir)?;
@@ -59,6 +106,7 @@ fn lock(cfg: &Config, name: &str, kind: &str, locked_path: &Path) -> Result<Lock
             .write(true)
             .create(true)
             .truncate(false)
+            .custom_flags(libc::O_NOFOLLOW)
             .open(&path)?;
         set_cloexec(&file);
         // SAFETY: `fd` is a valid open descriptor for the lifetime of the call.
@@ -122,6 +170,27 @@ mod tests {
         drop(held);
         // Released: taking it again works.
         let _again = lock_formula(&cfg, "jq").unwrap();
+    }
+
+    #[test]
+    fn a_download_lock_is_waited_for() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = Config::for_test(tmp.path());
+        let file = cfg.cache.join("api/internal/packages.arm64_tahoe.jws.json");
+        let held = lock_download(&cfg, &file).unwrap();
+        assert!(
+            held.path()
+                .ends_with("locks/packages.arm64_tahoe.jws.json.download.lock")
+        );
+        let short = Duration::from_millis(1);
+        let err = wait_for_download_lock(&cfg, &file, true, short).unwrap_err();
+        assert!(err.to_string().contains("has already locked"), "{err}");
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            drop(held);
+        });
+        lock_download_or_wait(&cfg, &file, true).unwrap();
+        release.join().unwrap();
     }
 
     #[test]
