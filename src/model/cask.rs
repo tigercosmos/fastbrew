@@ -36,6 +36,7 @@ pub struct CaskEntry {
     pub renames: Option<Value>,
     pub languages: Vec<String>,
     pub language_variations: Option<Value>,
+    /// `Cask#incompatible?`: this platform cannot install it.
     pub incompatible: bool,
 }
 
@@ -114,16 +115,13 @@ impl CaskEntry {
         self.depends_on_list(":cask")
     }
 
+    /// Tokens from `conflicts_with cask:`.
+    pub fn conflicting_casks(&self) -> Vec<String> {
+        string_list(self.conflicts_with_args.as_ref(), ":cask")
+    }
+
     fn depends_on_list(&self, key: &str) -> Vec<String> {
-        match self.depends_on_args.as_ref().and_then(|d| d.get(key)) {
-            Some(Value::String(s)) => vec![s.clone()],
-            Some(Value::Array(a)) => a
-                .iter()
-                .filter_map(Value::as_str)
-                .map(str::to_string)
-                .collect(),
-            _ => vec![],
-        }
+        string_list(self.depends_on_args.as_ref(), key)
     }
 
     /// Raw `depends_on macos:` value (symbol, comparator hash, or array).
@@ -146,6 +144,19 @@ impl CaskEntry {
             ),
             _ => None,
         }
+    }
+}
+
+/// A stanza argument that takes one string or a list of them.
+fn string_list(args: Option<&Value>, key: &str) -> Vec<String> {
+    match args.and_then(|args| args.get(key)) {
+        Some(Value::String(s)) => vec![s.clone()],
+        Some(Value::Array(a)) => a
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_string)
+            .collect(),
+        _ => vec![],
     }
 }
 

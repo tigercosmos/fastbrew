@@ -292,7 +292,7 @@ fn cli_reads_a_tap_formula_end_to_end() {
     for reference in ["tiger/test/bottled", "bottled"] {
         let info = sandbox.stdout(&["info", reference]);
         assert!(
-            info.starts_with("==> tiger/test/bottled: stable 2.0.0 (bottled)\n"),
+            info.starts_with("==> tiger/test/bottled: stable 2.0.0 (bottled) (Formula)\n"),
             "{info}"
         );
         assert!(info.contains("\nTap: tiger/test\n"), "{info}");

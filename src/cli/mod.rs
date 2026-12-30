@@ -10,6 +10,7 @@
 pub mod commands;
 pub mod doctor;
 pub mod fmt;
+pub mod info;
 pub mod misc;
 pub mod mutate;
 pub mod query;

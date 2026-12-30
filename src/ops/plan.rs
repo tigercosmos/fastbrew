@@ -75,15 +75,17 @@ impl Item {
 /// the caller.
 pub fn deprecate_disable_message(formula: &FormulaEntry) -> Option<String> {
     let status = formula.deprecate_disable()?;
-    let kind = status.kind();
-    let mut message = match status.because.as_deref() {
-        Some(reason) if !reason.is_empty() => {
-            format!("{kind} because it {}!", humanize_reason(reason))
-        }
-        _ => format!("{kind}!"),
+    let kind = if status.disabled {
+        "disabled"
+    } else {
+        "deprecated"
     };
-    if let Some(sentence) = status.date_sentence() {
-        message.push_str(&sentence);
+    let mut message = match status.because.as_deref() {
+        Some(reason) => format!("{kind} because it {}.", humanize_reason(reason)),
+        None => format!("{kind}."),
+    };
+    if let Some(sentence) = &status.date_sentence {
+        message.push_str(sentence);
     }
     if let Some(replacement) = replacement_with_type(
         status.replacement_formula.as_deref(),
@@ -126,10 +128,6 @@ fn humanize_reason(reason: &str) -> String {
 
 /// `FormulaInstaller#prelude_fetch`: refuse a disabled formula, warn about a
 /// deprecated one.
-///
-/// It switches on `DeprecateDisable.type`, which reports `:deprecated` first,
-/// so a formula that `deprecate!` already covered is only warned about even
-/// once its `disable!` date has passed.
 pub fn check_deprecate_disable(formula: &FormulaEntry, force: bool) -> Result<Option<String>> {
     let Some(status) = formula.deprecate_disable() else {
         return Ok(None);
@@ -138,7 +136,7 @@ pub fn check_deprecate_disable(formula: &FormulaEntry, force: bool) -> Result<Op
         return Ok(None);
     };
     let message = format!("{} has been {body}", formula.full_name());
-    if !status.deprecated && !force {
+    if status.disabled && !force {
         return Err(Error::user(message));
     }
     Ok(Some(message))
@@ -192,6 +190,44 @@ pub fn bottle_for(cfg: &Config, formula: &FormulaEntry) -> Option<BottleRef> {
         sha256,
         manifest_digest: manifest_digest(formula),
     })
+}
+
+/// `FormulaInstaller#check_requirements`: `root` and everything it runs with
+/// must be able to run on this machine.
+///
+/// Build requirements are left to the Ruby `brew`, which does the building.
+pub fn check_requirements(
+    cfg: &Config,
+    root: &FormulaEntry,
+    dependencies: &[FormulaEntry],
+) -> Result<()> {
+    let mut messages = Vec::new();
+    for formula in std::iter::once(root).chain(dependencies) {
+        for requirement in formula.requirements() {
+            if !requirement.is_required()
+                || requirement.is_satisfied()
+                || (requirement.is_maximum_macos() && is_satisfied(cfg, formula))
+            {
+                continue;
+            }
+            messages.push(format!(
+                "{}: {}",
+                formula.full_name(),
+                requirement.message()
+            ));
+        }
+    }
+    if messages.is_empty() {
+        return Ok(());
+    }
+    for message in &messages {
+        eprintln!("{}", message.trim_end_matches('\n'));
+    }
+    Err(Error::user(if messages.len() == 1 {
+        "An unsatisfied requirement failed this build."
+    } else {
+        "Unsatisfied requirements failed this build."
+    }))
 }
 
 /// `FormulaInstaller#pour_bottle?`, minus the build-time options fastbrew does
@@ -561,7 +597,7 @@ mod tests {
         let err = check_deprecate_disable(&f, false).unwrap_err();
         assert_eq!(
             err.to_string(),
-            "demo has been disabled because it is not maintained upstream! It was disabled on 2026-01-01."
+            "demo has been disabled because it is not maintained upstream. It was disabled on 2026-01-01."
         );
         // `--force` downgrades it to a warning.
         assert!(check_deprecate_disable(&f, true).unwrap().is_some());
@@ -576,7 +612,7 @@ mod tests {
         let message = check_deprecate_disable(&f, false).unwrap().unwrap();
         assert_eq!(
             message,
-            "demo has been deprecated because it it moved!\nReplacement:\n  brew install --formula other\n"
+            "demo has been deprecated because it it moved.\nReplacement:\n  brew install --formula other\n"
         );
     }
 

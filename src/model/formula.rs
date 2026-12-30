@@ -6,6 +6,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use super::requirement::{Requirement, is_requirement, parse_requirement};
 use super::sym;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -32,6 +33,8 @@ pub struct FormulaEntry {
     pub version_scheme: u32,
     /// `compatibility_version N`: raised when dependents must be rebuilt.
     pub compatibility_version: Option<u32>,
+    /// `Formula#incompatible?`: this platform cannot install it.
+    pub incompatible: bool,
     pub bottle_checksum: Option<String>,
     /// SHA-256 of this bottle's own OCI manifest (Homebrew 7).
     pub bottle_manifest_checksum: Option<String>,
@@ -148,9 +151,9 @@ impl KegOnly {
             return e.to_string();
         }
         match self {
-            KegOnly::VersionedFormula => "this is an alternate version of another formula".into(),
-            KegOnly::ProvidedByMacos => "macOS already provides this software and installing another version in\nparallel can cause all kinds of trouble".into(),
-            KegOnly::ShadowedByMacos => "macOS provides similar software and installing this software in\nparallel can cause all kinds of trouble".into(),
+            KegOnly::VersionedFormula => "it is an alternate version of another formula".into(),
+            KegOnly::ProvidedByMacos => "macOS already provides this software".into(),
+            KegOnly::ShadowedByMacos => "macOS provides similar software".into(),
             KegOnly::Reason(r) => r.clone(),
         }
     }
@@ -163,6 +166,23 @@ impl FormulaEntry {
         } else {
             format!("{}/{}", self.tap, self.name)
         }
+    }
+
+    /// `Formula#unversioned_formula_name`: `foo` for `foo@1.2`, `foo-full` for
+    /// `foo@1.2-full`, `None` for a name without a version.
+    pub fn unversioned_name(&self) -> Option<String> {
+        let (base, rest) = self.name.split_once('@')?;
+        let (version, suffix) = match rest.strip_suffix("-full") {
+            Some(version) => (version, "-full"),
+            None => (rest, ""),
+        };
+        let numeric =
+            !version.is_empty() && version.chars().all(|c| c.is_ascii_digit() || c == '.');
+        Some(if numeric {
+            format!("{base}{suffix}")
+        } else {
+            self.name.clone()
+        })
     }
 
     /// `<version>` or `<version>_<revision>`.
@@ -196,6 +216,14 @@ impl FormulaEntry {
         self.stable_dependencies
             .iter()
             .filter_map(parse_dependency)
+            .collect()
+    }
+
+    /// What the stable build needs from the machine itself.
+    pub fn requirements(&self) -> Vec<Requirement> {
+        self.stable_dependencies
+            .iter()
+            .filter_map(parse_requirement)
             .collect()
     }
 
@@ -250,9 +278,10 @@ impl FormulaEntry {
             .collect()
     }
 
-    /// `Formula#deprecated?`.
+    /// Deprecated and not (yet) disabled: what `DeprecateDisable.type` calls
+    /// `:deprecated`.
     pub fn is_deprecated(&self) -> bool {
-        self.deprecate_disable().is_some_and(|s| s.deprecated)
+        self.deprecate_disable().is_some_and(|s| !s.disabled)
     }
 
     /// `Formula#disabled?`.
@@ -269,57 +298,44 @@ impl FormulaEntry {
         parse_deprecate(self.disable_args.as_ref()?)
     }
 
-    /// The two stanzas combined the way `Formula#deprecate!`/`#disable!` and
-    /// `DeprecateDisable.message` do, or `None` when neither is present.
+    /// The two stanzas resolved against today's date, or `None` when neither is
+    /// in effect yet. Port of `deprecate_disable/dsl.rb`.
     ///
-    /// `disable!` with a date that has not arrived yet only deprecates the
-    /// formula (`formula.rb#disable!`), so the date decides whether an install
-    /// is refused or merely warned about.
+    /// A `disable!` date that has not arrived only deprecates the formula, and
+    /// only when there is no `deprecate!` stanza to say when that happens.
     pub fn deprecate_disable(&self) -> Option<DeprecateDisableStatus> {
+        self.deprecate_disable_on(&today())
+    }
+
+    fn deprecate_disable_on(&self, today: &str) -> Option<DeprecateDisableStatus> {
         let deprecate = self.deprecation();
         let disable = self.disablement();
-        if deprecate.is_none() && disable.is_none() {
-            return None;
-        }
-        let disable_date = disable
-            .as_ref()
-            .and_then(|d| d.date.clone())
-            .filter(|d| !d.is_empty());
-        let disabled = disable.is_some()
-            && disable_date
-                .as_deref()
-                .is_none_or(|d| d <= today().as_str());
-        let deprecated = deprecate.is_some() || !disabled;
-        // `DeprecateDisable.message` reads `deprecation_reason` whenever the
-        // formula is deprecated at all, and `deprecate!`'s fields win when it
-        // is present; otherwise the future `disable!` branch copies its own
-        // reason across. The replacement comes from `disable!` first.
-        let reason_source = if deprecated {
-            deprecate.as_ref().or(disable.as_ref())
+        // Dates are `YYYY-MM-DD`, which sort like `Date`.
+        let arrived =
+            |stanza: &DeprecateDisable| stanza.date.as_deref().is_none_or(|date| date <= today);
+        let disabled = disable.as_ref().is_some_and(arrived);
+        let source = if disabled {
+            disable.as_ref()
+        } else if deprecate.is_some() {
+            deprecate.as_ref().filter(|stanza| arrived(stanza))
         } else {
             disable.as_ref()
+        }?;
+        let date = |stanza: &Option<DeprecateDisable>| stanza.as_ref().and_then(|s| s.date.clone());
+        let date_sentence = match (date(&disable), date(&deprecate)) {
+            (Some(date), _) if disabled => Some(format!(" It was disabled on {date}.")),
+            (Some(date), _) => Some(format!(" It will be disabled on {date}.")),
+            (None, Some(date)) => Some(plus_twelve_months(&date))
+                .filter(|date| date.as_str() >= today)
+                .map(|date| format!(" The estimated disable date is {date}.")),
+            (None, None) => None,
         };
-        let replacement_source = if disabled {
-            disable.as_ref()
-        } else {
-            deprecate.as_ref().or(disable.as_ref())
-        };
-        // `DeprecateDisable.message` falls back to one year after the
-        // deprecation date (`REMOVE_DISABLED_TIME_WINDOW`).
-        let date = disable_date.or_else(|| {
-            deprecate
-                .as_ref()
-                .and_then(|d| d.date.as_deref())
-                .filter(|d| !d.is_empty())
-                .map(plus_twelve_months)
-        });
         Some(DeprecateDisableStatus {
-            deprecated,
             disabled,
-            because: reason_source.and_then(|s| s.because.clone()),
-            date,
-            replacement_formula: replacement_source.and_then(|s| s.replacement_formula.clone()),
-            replacement_cask: replacement_source.and_then(|s| s.replacement_cask.clone()),
+            because: source.because.clone().filter(|reason| !reason.is_empty()),
+            date_sentence,
+            replacement_formula: source.replacement_formula.clone(),
+            replacement_cask: source.replacement_cask.clone(),
         })
     }
 
@@ -336,9 +352,9 @@ impl FormulaEntry {
             .map(|s| sym(s).to_string())
     }
 
-    /// Human-readable license (SPDX expression), approximating `SPDX.license_expression_to_string`.
+    /// The license as an SPDX expression.
     pub fn license_string(&self) -> Option<String> {
-        self.license.as_ref().map(license_to_string)
+        self.license.as_ref().map(|l| license_to_string(l, false))
     }
 
     /// Path of the formula file inside its tap: the parsed path for tap
@@ -382,43 +398,15 @@ pub struct DeprecateDisable {
 }
 
 /// `deprecate!` and `disable!` resolved against today's date.
-///
-/// Both flags can be true at once: `deprecate!` followed by a `disable!` whose
-/// date has passed leaves `Formula#deprecated?` true as well, which is what
-/// `DeprecateDisable.type` reports.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeprecateDisableStatus {
-    /// `Formula#deprecated?`
-    pub deprecated: bool,
-    /// `Formula#disabled?`: only a `disable!` date that has arrived.
+    /// `DeprecateDisable.type`: `:disabled` when set, `:deprecated` otherwise.
     pub disabled: bool,
     pub because: Option<String>,
-    /// The date the formula is or will be disabled on.
-    pub date: Option<String>,
+    /// The date sentence `DeprecateDisable.message` appends, if any.
+    pub date_sentence: Option<String>,
     pub replacement_formula: Option<String>,
     pub replacement_cask: Option<String>,
-}
-
-impl DeprecateDisableStatus {
-    /// `DeprecateDisable.type`, which reports a deprecation first.
-    pub fn kind(&self) -> &'static str {
-        if self.deprecated {
-            "deprecated"
-        } else {
-            "disabled"
-        }
-    }
-
-    /// The date sentence `DeprecateDisable.message` appends, if any. Past and
-    /// future are decided by the date, not by the kind.
-    pub fn date_sentence(&self) -> Option<String> {
-        let date = self.date.as_deref()?;
-        Some(if date < today().as_str() {
-            format!(" It was disabled on {date}.")
-        } else {
-            format!(" It will be disabled on {date}.")
-        })
-    }
 }
 
 /// Today as `YYYY-MM-DD`, which sorts like `Date`.
@@ -471,7 +459,7 @@ where
     })
 }
 
-fn parse_tag(s: &str) -> Option<DependencyTag> {
+pub(super) fn parse_tag(s: &str) -> Option<DependencyTag> {
     match sym(s) {
         "build" => Some(DependencyTag::Build),
         "test" => Some(DependencyTag::Test),
@@ -483,14 +471,18 @@ fn parse_tag(s: &str) -> Option<DependencyTag> {
 }
 
 /// `"name"` | `{"name": ":build"}` | `{"name": [":build", ":test"]}`.
+/// `None` for a requirement (`":macos"`), which names no formula.
 pub fn parse_dependency(v: &Value) -> Option<Dependency> {
     match v {
-        Value::String(s) => Some(Dependency {
+        Value::String(s) if !is_requirement(s) => Some(Dependency {
             name: s.clone(),
             tags: vec![],
         }),
         Value::Object(map) => {
             let (name, tags) = map.iter().next()?;
+            if is_requirement(name) {
+                return None;
+            }
             let tags = match tags {
                 Value::String(s) => parse_tag(s).into_iter().collect(),
                 Value::Array(a) => a
@@ -521,45 +513,50 @@ pub fn parse_uses_from_macos(v: &Value) -> Option<UsesFromMacos> {
     Some(UsesFromMacos { dep, since })
 }
 
-fn license_to_string(v: &Value) -> String {
-    match v {
-        Value::String(s) => s.clone(),
-        Value::Array(a) => a
-            .iter()
-            .map(license_to_string)
-            .collect::<Vec<_>>()
-            .join(" and "),
-        Value::Object(m) => {
-            let mut parts = vec![];
-            for (k, val) in m {
-                match sym(k) {
-                    "any_of" => parts.push(format!(
-                        "({})",
-                        val.as_array()
-                            .map(|a| a
-                                .iter()
-                                .map(license_to_string)
-                                .collect::<Vec<_>>()
-                                .join(" or "))
-                            .unwrap_or_default()
-                    )),
-                    "all_of" => parts.push(
-                        val.as_array()
-                            .map(|a| {
-                                a.iter()
-                                    .map(license_to_string)
-                                    .collect::<Vec<_>>()
-                                    .join(" and ")
-                            })
-                            .unwrap_or_default(),
-                    ),
-                    "with" => parts.push(format!("with {}", val.as_str().unwrap_or(""))),
-                    other => parts.push(format!("{other} {}", license_to_string(val))),
-                }
-            }
-            parts.join(" ")
+/// `SPDX.license_expression_to_string`. `bracket` is set for an expression
+/// nested in another one.
+fn license_to_string(expression: &Value, bracket: bool) -> String {
+    let map = match expression {
+        Value::String(s) => {
+            return match s.strip_prefix(':') {
+                Some(symbol) => format!("LicenseRef-Homebrew-{}", symbol.replace('_', "-")),
+                None => s.clone(),
+            };
         }
-        other => other.to_string(),
+        Value::Object(map) => map,
+        other => return other.to_string(),
+    };
+    let mut operator = " AND ";
+    let mut bracket = bracket;
+    let parts: Vec<String> = if map.len() == 1 {
+        map.iter()
+            .flat_map(|(key, value)| match (key.as_str(), value) {
+                (":any_of" | ":all_of" | ":one_of", Value::Array(list)) => {
+                    if key == ":any_of" {
+                        operator = " OR ";
+                    }
+                    list.iter().map(|l| license_to_string(l, true)).collect()
+                }
+                (license, options) => {
+                    let exception = options.get(":with").and_then(Value::as_str);
+                    vec![format!("{license} WITH {}", exception.unwrap_or_default())]
+                }
+            })
+            .collect()
+    } else {
+        bracket = false;
+        map.iter()
+            .map(|(key, value)| {
+                let single = serde_json::Map::from_iter([(key.clone(), value.clone())]);
+                license_to_string(&Value::Object(single), true)
+            })
+            .collect()
+    };
+    let joined = parts.join(operator);
+    if bracket {
+        format!("({joined})")
+    } else {
+        joined
     }
 }
 
@@ -598,5 +595,74 @@ mod tests {
         let e: FormulaEntry = serde_json::from_value(json!({"stable_version": "1"})).unwrap();
         assert_eq!(e.bottle_cellar_kind(), BottleCellar::AnySkipRelocation);
         assert!(!e.has_bottle());
+    }
+
+    #[test]
+    fn licenses_become_spdx_expressions() {
+        let text = |license: Value| {
+            let e: FormulaEntry = serde_json::from_value(json!({ "license": license })).unwrap();
+            e.license_string().unwrap()
+        };
+        assert_eq!(text(json!("MIT")), "MIT");
+        assert_eq!(
+            text(json!(":public_domain")),
+            "LicenseRef-Homebrew-public-domain"
+        );
+        assert_eq!(text(json!({":any_of": ["MIT", "0BSD"]})), "MIT OR 0BSD");
+        assert_eq!(
+            text(json!({":all_of": [{":any_of": ["BSD-3-Clause", "GPL-2.0-only"]}, "MIT"]})),
+            "(BSD-3-Clause OR GPL-2.0-only) AND MIT"
+        );
+        assert_eq!(
+            text(json!({"GPL-3.0-or-later": {":with": "GCC-exception-3.1"}})),
+            "GPL-3.0-or-later WITH GCC-exception-3.1"
+        );
+    }
+
+    #[test]
+    fn lifecycle_stanzas_follow_their_dates() {
+        let status = |args: Value| {
+            let e: FormulaEntry = serde_json::from_value(args).unwrap();
+            e.deprecate_disable_on("2026-12-31")
+        };
+        let old = json!({":date": "2026-06-01", ":because": ":unmaintained"});
+        let past = json!({":date": "2026-12-01", ":because": ":does_not_build"});
+        let future = json!({":date": "2027-03-01", ":because": ":repo_archived"});
+
+        let s = status(json!({"deprecate_args": old})).unwrap();
+        assert!(!s.disabled);
+        assert_eq!(
+            s.date_sentence.as_deref(),
+            Some(" The estimated disable date is 2027-06-01.")
+        );
+        // The estimate is dropped once it has passed.
+        let s = status(json!({"deprecate_args": {":date": "2025-01-01"}})).unwrap();
+        assert_eq!(s.date_sentence, None);
+
+        // An arrived `disable!` wins over the deprecation, reason included.
+        let s = status(json!({"deprecate_args": old, "disable_args": past})).unwrap();
+        assert!(s.disabled);
+        assert_eq!(s.because.as_deref(), Some("does_not_build"));
+        assert_eq!(
+            s.date_sentence.as_deref(),
+            Some(" It was disabled on 2026-12-01.")
+        );
+
+        // A future `disable!` deprecates on its own, but keeps `deprecate!`'s
+        // reason when there is one, and waits for its date.
+        let s = status(json!({"disable_args": future})).unwrap();
+        assert!(!s.disabled);
+        assert_eq!(s.because.as_deref(), Some("repo_archived"));
+        assert_eq!(
+            s.date_sentence.as_deref(),
+            Some(" It will be disabled on 2027-03-01.")
+        );
+        let s = status(json!({"deprecate_args": old, "disable_args": future})).unwrap();
+        assert_eq!(s.because.as_deref(), Some("unmaintained"));
+        assert_eq!(status(json!({"deprecate_args": future})), None);
+        assert_eq!(
+            status(json!({"deprecate_args": future, "disable_args": future})),
+            None
+        );
     }
 }

@@ -254,6 +254,7 @@ pub fn english_name(kind: &str) -> String {
         "vst_plugin" => "VST Plugin".into(),
         "vst3_plugin" => "VST3 Plugin".into(),
         "app_image" | "appimage" => "App Image".into(),
+        "generate_completions_from_executable" => "Generated Completion".into(),
         other => other
             .split('_')
             .map(|word| {

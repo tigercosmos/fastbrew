@@ -615,22 +615,25 @@ fn tag_json(v: &RValue) -> Json {
     }
 }
 
-/// `"x"` | `{"x": ":build"}` | `{"x": [":build", ":test"]}`; `None` for requirements.
+/// `"x"` | `{"x": ":build"}` | `{"x": [":build", ":test"]}`, and the same shapes
+/// with a symbol for a requirement (`":macos"`, `{":macos": ":sequoia"}`).
 fn depends_on_json(args: &Args) -> Option<Json> {
     if let Some(name) = args.first().and_then(RValue::as_str) {
         return Some(Json::String(name.to_string()));
     }
+    if let Some(name @ ("macos" | "linux" | "xcode")) = args.first().and_then(RValue::as_sym) {
+        return Some(Json::String(format!(":{name}")));
+    }
     // `depends_on "x" => :build` lands in kwargs as ("x", :build).
     for (key, value) in &args.kwargs {
-        // `macos:`, `arch:`, `xcode:`, `maximum_macos:` are requirements, not deps.
-        if matches!(
-            key.as_str(),
-            "macos" | "arch" | "xcode" | "maximum_macos" | "linux" | "codesign" | "java"
-        ) {
-            continue;
-        }
+        let key = match key.as_str() {
+            "macos" | "arch" | "xcode" | "maximum_macos" | "linux" => format!(":{key}"),
+            // The API leaves these requirements out as well.
+            "codesign" | "java" => continue,
+            _ => key.clone(),
+        };
         let mut map = Map::new();
-        map.insert(key.clone(), tag_json(value));
+        map.insert(key, tag_json(value));
         return Some(Json::Object(map));
     }
     None
