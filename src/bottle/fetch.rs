@@ -146,6 +146,24 @@ fn download_manifest(
     Ok(parsed)
 }
 
+/// `Install.bottle_download_size`: what each bottle weighs, for a dry run or
+/// an upgrade plan. The manifests stay cached for the download that follows;
+/// one that cannot be had only leaves its size out.
+pub fn download_sizes(cfg: &Config, bottles: &[Option<BottleRef>]) -> Vec<Option<String>> {
+    let size = |bottle: &Option<BottleRef>| {
+        let manifest = fetch_manifest(cfg, bottle.as_ref()?, true).ok()?;
+        manifest.bottle_size.map(crate::keg::disk_usage_readable)
+    };
+    let run = || bottles.par_iter().map(size).collect();
+    match rayon::ThreadPoolBuilder::new()
+        .num_threads(cfg.download_concurrency.max(1))
+        .build()
+    {
+        Ok(pool) => pool.install(run),
+        Err(_) => run(),
+    }
+}
+
 /// Returns the path of the verified cached blob.
 pub fn fetch_blob(cfg: &Config, bottle: &BottleRef, quiet: bool) -> Result<PathBuf> {
     let url = bottle.blob_url();

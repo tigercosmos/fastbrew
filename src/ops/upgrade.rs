@@ -5,6 +5,7 @@
 //! and `cmd/upgrade/*.rb`, and `Homebrew::Upgrade` (`upgrade.rb`).
 
 use crate::api::index::Index;
+use crate::bottle::fetch;
 use crate::config::Config;
 use crate::error::{Error, Result};
 use crate::keg::{self, Keg, installed};
@@ -32,6 +33,8 @@ pub struct VersionChange {
     pub name: String,
     pub old_version: Option<String>,
     pub new_version: String,
+    /// The size of the download, such as `2.4MB`.
+    pub size: Option<String>,
 }
 
 /// Empty `roots` means everything outdated.
@@ -92,7 +95,7 @@ pub fn upgrade_formulae(
             packages(pinned.len())
         ));
     }
-    let summary = Summary {
+    let mut summary = Summary {
         version_changes: targets.iter().map(|f| version_change(cfg, f)).collect(),
         pinned: pinned.iter().map(|f| version_change(cfg, f)).collect(),
         deprecated_or_disabled: targets
@@ -119,7 +122,18 @@ pub fn upgrade_formulae(
         cleanup::preview_cleanup_after_install(cfg, index, &entries);
     }
     if show_plan {
+        let bottles: Vec<_> = targets
+            .iter()
+            .map(|f| plan::bottle_for(cfg, &f.entry))
+            .collect();
+        let sizes = fetch::download_sizes(cfg, &bottles);
+        for (change, size) in summary.version_changes.iter_mut().zip(sizes) {
+            change.size = size;
+        }
         summary.print("Would upgrade");
+        for change in &mut summary.version_changes {
+            change.size = None;
+        }
     }
     if opts.dry_run {
         return finish(failures);
@@ -228,7 +242,7 @@ fn installed_on_request(cfg: &Config, entry: &FormulaEntry) -> bool {
 }
 
 /// The keg `opt/<name>` points at (`Formula#optlinked?`).
-fn opt_keg(cfg: &Config, entry: &FormulaEntry) -> Option<Keg> {
+pub fn opt_keg(cfg: &Config, entry: &FormulaEntry) -> Option<Keg> {
     keg::keg_at_record(cfg, &cfg.opt_record(&entry.name))
 }
 
@@ -242,6 +256,7 @@ fn version_change(cfg: &Config, formula: &OutdatedFormula) -> VersionChange {
         } else {
             formula.entry.pkg_version()
         },
+        size: None,
     }
 }
 
@@ -295,8 +310,8 @@ fn finish(failures: Vec<String>) -> Result<()> {
 }
 
 /// `Formatter.version_changes`: `name old -> new` or `name version`, in
-/// columns. Versions too long for the terminal are cut; redirected output has
-/// them in full.
+/// columns, followed by the download size when it is known. Versions too long
+/// for the terminal are cut; redirected output has them in full.
 pub fn version_changes(changes: &[VersionChange]) -> Vec<String> {
     let width = output::stdout_is_tty().then(output::terminal_width);
     align_version_changes(changes, width)
@@ -319,7 +334,9 @@ fn align_version_changes(changes: &[VersionChange], width: Option<usize>) -> Vec
         // Room for XXX.YYY.ZZZ and "...", even if a narrow terminal must wrap.
         const MINIMUM: usize = 14;
         let arrow = if new_width > 0 { ARROW } else { 0 };
-        let available = width.saturating_sub(name_width + separator.len() + arrow);
+        let size = changes.iter().filter_map(|c| c.size.as_deref().map(len));
+        let size = size.max().map_or(0, |size| size + 2 + separator.len());
+        let available = width.saturating_sub(name_width + separator.len() + size + arrow);
         // Share the space evenly, but let a long version use what a short one
         // leaves over.
         old_width = old_width.min(
@@ -337,18 +354,28 @@ fn align_version_changes(changes: &[VersionChange], width: Option<usize>) -> Vec
         let kept: String = s.chars().take(max.saturating_sub(3)).collect();
         format!("{kept}...")
     };
+    let versions: Vec<String> = changes
+        .iter()
+        .map(|c| match &c.old_version {
+            None => truncate(&c.new_version, old_width),
+            Some(old) => format!(
+                "{:old_width$} -> {}",
+                truncate(old, old_width),
+                truncate(&c.new_version, new_width)
+            ),
+        })
+        .collect();
+    let versions_width = versions.iter().map(|v| len(v)).max().unwrap_or(0);
     changes
         .iter()
-        .map(|c| {
-            let versions = match &c.old_version {
-                None => truncate(&c.new_version, old_width),
-                Some(old) => format!(
-                    "{:old_width$} -> {}",
-                    truncate(old, old_width),
-                    truncate(&c.new_version, new_width)
-                ),
-            };
-            let line = format!("{:name_width$}{separator}{versions}", c.name);
+        .zip(versions)
+        .map(|(c, versions)| {
+            let size = c.size.as_ref().map(|s| format!("({s})"));
+            let size = size.unwrap_or_default();
+            let line = format!(
+                "{:name_width$}{separator}{versions:versions_width$}{separator}{size}",
+                c.name
+            );
             line.trim_end().to_string()
         })
         .collect()
@@ -369,6 +396,7 @@ mod tests {
             name: name.into(),
             old_version: old.map(str::to_string),
             new_version: new.into(),
+            size: None,
         }
     }
 
@@ -399,6 +427,29 @@ mod tests {
                 "jq         1.8.1  -> 1.8.2",
                 "oniguruma  6.9.10 -> 6.9.11",
                 "xz         5.8",
+            ]
+        );
+    }
+
+    #[test]
+    fn sizes_have_their_own_column() {
+        let sized = |name, old, new, size: &str| VersionChange {
+            size: Some(size.into()),
+            ..change(name, old, new)
+        };
+        assert_eq!(
+            align_version_changes(
+                &[
+                    sized("sqlite", None, "3.55.0", "1.9MB"),
+                    sized("ripgrep", Some("0.0.1"), "16.0.0", "2.2MB"),
+                    change("jq", None, "1.8.2"),
+                ],
+                None
+            ),
+            [
+                "sqlite   3.55.0            (1.9MB)",
+                "ripgrep  0.0.1  -> 16.0.0  (2.2MB)",
+                "jq       1.8.2",
             ]
         );
     }

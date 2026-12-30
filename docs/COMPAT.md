@@ -678,8 +678,13 @@ DIFFERENCE: Homebrew asks before it goes on when the plan holds packages that
 were not named, if both ends are a terminal; fastbrew never asks. DIFFERENCE:
 `upgrade <formula>` does not upgrade the outdated dependents of `<formula>`,
 nor reinstall those with broken linkage; a bare `upgrade` upgrades them like
-everything else. `install --dry-run` prints `==> Would install 1 formula:` and
-the same columns. Install progress:
+everything else. `install --dry-run` prints the same columns under `==>
+Would install 1 formula:`, `==> Would upgrade 1 formula:` for those another
+version is installed of, and `==> Would install 2 dependencies for <formula>:`.
+Requested packages end in their download size, `(2.4MB)`; it comes from the
+bottle manifest, which a plan therefore downloads, and is left out when that
+fails. DIFFERENCE: a dependency shared by two of the named formulae, or named
+itself, is listed once, not under each of them. Install progress:
 `==> Fetching hello`, `==> Downloading https://ghcr.io/v2/homebrew/core/hello/manifests/sha256:<digest>`, `Already downloaded: <path>` or a progress bar, `==> Pouring hello--2.12.3.arm64_tahoe.bottle.1.tar.gz`, `🍺  /opt/homebrew/Cellar/hello/2.12.3: 8 files, 186KB`. `Pouring` names the bottle, not the hashed cache file it was read from. Dependencies print `==> Installing dependencies for jq: oniguruma` then `==> Installing jq dependency: oniguruma`, and after everything `==> Installing jq`; with several formulae named, each gets its own heading listing only its own dependencies. DIFFERENCE: a formula that is both named on the command line and another named formula's dependency is installed once, as a requested formula, and is left out of the dependency headings and of `--dry-run`'s `Would install <n> dependencies for <formula>:` block. Homebrew builds one `FormulaInstaller` per named formula and lists such a formula in both places (its `print_dry_run_dependencies` takes a `skip_formula_names:` argument for exactly this, which `install` does not pass). Plan entries are keyed by full name, so `jq` and `user/repo/jq` stay two packages; because one rack cannot hold both, planning fails before anything is locked or fetched with `Error: Formulae with the same name from different taps cannot be installed at the same time:` followed by the two full names and a `brew uninstall <name>` hint. Homebrew has no message for the pair named in one run: it installs the first and then refuses the second in `install/check.rb` with "<name> was installed from the <tap> tap but you are trying to install it from the <tap> tap".
 
 DIFFERENCE: fastbrew applies that same check to every command that acts on an

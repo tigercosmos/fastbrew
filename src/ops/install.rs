@@ -5,7 +5,7 @@
 //! `link`, `install_service`, `caveats`, `summary`), with the already-installed
 //! messages of `Homebrew::Install.install_formula?` (`install/check.rb`).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 
 use rayon::prelude::*;
@@ -21,7 +21,7 @@ use crate::keg::link::LinkOptions;
 use crate::keg::lock::{self, Lock};
 use crate::model::FormulaEntry;
 use crate::ops::plan::{self, Action, Already, Item};
-use crate::ops::upgrade::{VersionChange, version_changes};
+use crate::ops::upgrade::{self, VersionChange, version_changes};
 use crate::ops::{caveats, cleanup, postinstall, receipt};
 use crate::output;
 use crate::resolve;
@@ -113,7 +113,7 @@ pub fn install_formulae_with(
     let plan = build_plan(cfg, index, roots, opts, mode)?;
 
     if opts.dry_run {
-        print_dry_run(cfg, &plan, opts, mode);
+        print_dry_run(cfg, &plan, opts);
         return Ok(());
     }
 
@@ -257,38 +257,42 @@ pub fn install_formulae_with(
 }
 
 /// `Homebrew::Install.install_formulae`'s `--dry-run` branch: the requested
-/// formulae on one line, then one block per formula for its dependencies,
-/// split into the ones that would be installed and the ones upgraded.
-fn print_dry_run(cfg: &Config, plan: &Plan, opts: &InstallOptions, mode: Mode) {
-    let verb = if opts.reinstall {
-        "reinstall"
-    } else if mode.upgrade {
-        "upgrade"
-    } else {
-        "install"
-    };
+/// formulae, those that another version is installed of under their own
+/// heading, then one block per formula for its dependencies, split into the
+/// ones that would be installed and the ones upgraded.
+fn print_dry_run(cfg: &Config, plan: &Plan, opts: &InstallOptions) {
     // In the order the user named them, and once each: a formula that is both
     // requested and another root's dependency is one item, not two.
-    let requested: Vec<VersionChange> = plan
+    let requested: Vec<&Item> = plan
         .roots
         .iter()
         .filter_map(|root| {
             plan.items
                 .iter()
                 .find(|i| i.requested && i.formula.full_name() == *root)
-                .map(|i| VersionChange {
-                    name: i.formula.full_name(),
-                    old_version: None,
-                    new_version: i.pkg_version(),
-                })
         })
         .collect();
-    if !requested.is_empty() {
+    let bottles: Vec<_> = requested.iter().map(|i| Some(i.bottle.clone())).collect();
+    let mut groups: BTreeMap<&str, Vec<VersionChange>> = BTreeMap::new();
+    for (item, size) in requested.iter().zip(fetch::download_sizes(cfg, &bottles)) {
+        let mut change = version_change(cfg, item);
+        change.size = size;
+        let verb = if opts.reinstall {
+            change.old_version = None;
+            "reinstall"
+        } else if change.old_version.is_some() {
+            "upgrade"
+        } else {
+            "install"
+        };
+        groups.entry(verb).or_default().push(change);
+    }
+    for (verb, group) in groups {
         output::ohai(&format!(
             "Would {verb} {}:",
-            pluralize("formula", requested.len())
+            pluralize("formula", group.len())
         ));
-        println!("{}", version_changes(&requested).join("\n"));
+        println!("{}", version_changes(&group).join("\n"));
     }
 
     for root in &plan.roots {
@@ -304,7 +308,7 @@ fn print_dry_run(cfg: &Config, plan: &Plan, opts: &InstallOptions, mode: Mode) {
             let group: Vec<VersionChange> = deps
                 .iter()
                 .filter(|i| i.action == wanted)
-                .map(|i| dependency_change(cfg, i))
+                .map(|i| version_change(cfg, i))
                 .collect();
             if group.is_empty() {
                 continue;
@@ -319,15 +323,18 @@ fn print_dry_run(cfg: &Config, plan: &Plan, opts: &InstallOptions, mode: Mode) {
 }
 
 /// `Upgrade.formula_version_change`: the installed version only when it is
-/// another one.
-fn dependency_change(cfg: &Config, item: &Item) -> VersionChange {
+/// another one. The opt link says which one is in use.
+fn version_change(cfg: &Config, item: &Item) -> VersionChange {
     let new_version = item.pkg_version();
     VersionChange {
         name: item.formula.full_name(),
-        old_version: keg::latest_keg(cfg, item.name())
+        old_version: upgrade::opt_keg(cfg, &item.formula)
+            .filter(keg::Keg::has_receipt)
+            .or_else(|| keg::latest_keg(cfg, item.name()))
             .map(|k| k.version.to_string())
             .filter(|current| *current != new_version),
         new_version,
+        size: None,
     }
 }
 
