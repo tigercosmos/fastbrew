@@ -20,7 +20,7 @@ use crate::deps::{self, DepOptions};
 use crate::error::{Error, Result};
 use crate::keg::{self, Keg};
 use crate::model::FormulaEntry;
-use crate::model::formula::BottleCellar;
+use crate::model::formula::{BottleCellar, DeprecateDisableStatus};
 use crate::platform::{BottleTag, Host};
 use crate::version::PkgVersion;
 
@@ -74,14 +74,25 @@ impl Item {
 /// `DeprecateDisable.message`, with the leading `<full_name> has been ` added by
 /// the caller.
 pub fn deprecate_disable_message(formula: &FormulaEntry) -> Option<String> {
-    let status = formula.deprecate_disable()?;
+    Some(lifecycle_message(
+        &formula.deprecate_disable()?,
+        humanize_reason,
+    ))
+}
+
+/// `DeprecateDisable.message` for a formula or a cask: `reason_text` spells out the
+/// symbolic reasons, which differ between the two.
+pub fn lifecycle_message(
+    status: &DeprecateDisableStatus,
+    reason_text: impl Fn(&str) -> String,
+) -> String {
     let kind = if status.disabled {
         "disabled"
     } else {
         "deprecated"
     };
     let mut message = match status.because.as_deref() {
-        Some(reason) => format!("{kind} because it {}.", humanize_reason(reason)),
+        Some(reason) => format!("{kind} because it {}.", reason_text(reason)),
         None => format!("{kind}."),
     };
     if let Some(sentence) = &status.date_sentence {
@@ -93,7 +104,7 @@ pub fn deprecate_disable_message(formula: &FormulaEntry) -> Option<String> {
     ) {
         message.push_str(&format!("\nReplacement:\n  brew install {replacement}\n"));
     }
-    Some(message)
+    message
 }
 
 pub fn replacement_with_type(formula: Option<&str>, cask: Option<&str>) -> Option<String> {

@@ -12,7 +12,9 @@ use serde_json::Value;
 use crate::api::index::Index;
 use crate::config::Config;
 use crate::error::{Error, Result};
+use crate::model::formula::{DeprecateDisableStatus, today};
 use crate::model::{CaskEntry, sym};
+use crate::ops::plan;
 use crate::output;
 use crate::platform::{Host, MacOsVersion};
 
@@ -783,107 +785,31 @@ fn cask_reason(symbol: &str) -> Option<&'static str> {
     })
 }
 
-/// What `deprecate!` and `disable!` come to today (`Cask::DSL#deprecate!`,
-/// `#disable!`): a date that has not come yet only announces the change.
-struct Lifecycle<'a> {
-    disabled: bool,
-    /// The arguments that hold the reason and the replacement.
-    args: Option<&'a Value>,
-    deprecation_date: Option<chrono::NaiveDate>,
-    disable_date: Option<chrono::NaiveDate>,
+/// What `deprecate!` and `disable!` come to on `today` (`YYYY-MM-DD`).
+fn lifecycle(cask: &CaskEntry, today: &str) -> Option<DeprecateDisableStatus> {
+    DeprecateDisableStatus::resolve(
+        cask.deprecate_args.as_ref(),
+        cask.disable_args.as_ref(),
+        today,
+    )
 }
 
-impl<'a> Lifecycle<'a> {
-    fn of(cask: &'a CaskEntry, today: chrono::NaiveDate) -> Option<Lifecycle<'a>> {
-        let date = |args: &Option<Value>| {
-            args.as_ref()?
-                .get(":date")?
-                .as_str()?
-                .parse::<chrono::NaiveDate>()
-                .ok()
-        };
-        let deprecation_date = date(&cask.deprecate_args);
-        let disable_date = date(&cask.disable_args);
-        let due = |date: Option<chrono::NaiveDate>| date.is_none_or(|d| d <= today);
-        let deprecated = cask
-            .deprecate_args
-            .as_ref()
-            .filter(|_| due(deprecation_date));
-        let (disabled, args) = match &cask.disable_args {
-            Some(args) if due(disable_date) => (true, Some(args)),
-            // A cask with a disable date ahead of it is deprecated until then,
-            // unless `deprecate!` has its own date for that.
-            Some(args) if cask.deprecate_args.is_none() => (false, Some(args)),
-            _ => (false, deprecated),
-        };
-        args.is_some().then_some(Lifecycle {
-            disabled,
-            args,
-            deprecation_date,
-            disable_date,
-        })
-    }
-
-    fn message(&self, today: chrono::NaiveDate) -> String {
-        let status = if self.disabled {
-            "disabled"
-        } else {
-            "deprecated"
-        };
-        let text = |key: &str| self.args.and_then(|a| a.get(key)).and_then(Value::as_str);
-        let mut message = match text(":because") {
-            Some(reason) => {
-                let sentence = reason
-                    .strip_prefix(':')
-                    .map(|symbol| cask_reason(symbol).unwrap_or(symbol))
-                    .unwrap_or(reason);
-                format!("{status} because it {sentence}.")
-            }
-            None => format!("{status}."),
-        };
-        if let Some(date) = self.disable_date {
-            message.push_str(&if self.disabled {
-                format!(" It was disabled on {date}.")
-            } else {
-                format!(" It will be disabled on {date}.")
-            });
-        } else if let Some(estimate) = self
-            .deprecation_date
-            .and_then(|d| d.checked_add_months(chrono::Months::new(12)))
-            .filter(|d| *d >= today)
-        {
-            message.push_str(&format!(" The estimated disable date is {estimate}."));
-        }
-        let both = text(":replacement");
-        let formula = text(":replacement_formula").or(both);
-        let cask = text(":replacement_cask").or(both);
-        let replacement = match (formula, cask) {
-            (Some(formula), Some(cask)) if formula == cask => Some(formula.to_string()),
-            (Some(formula), _) => Some(format!("--formula {formula}")),
-            (None, Some(cask)) => Some(format!("--cask {cask}")),
-            (None, None) => None,
-        };
-        if let Some(replacement) = replacement {
-            message.push_str(&format!("\nReplacement:\n  brew install {replacement}"));
-        }
-        message
-    }
-}
-
-fn today() -> chrono::NaiveDate {
-    chrono::Local::now().date_naive()
+fn lifecycle_message(status: &DeprecateDisableStatus) -> String {
+    let message = plan::lifecycle_message(status, |reason| {
+        cask_reason(reason).unwrap_or(reason).to_string()
+    });
+    message.trim_end().to_string()
 }
 
 /// `Cask#disabled?`.
 pub fn is_disabled(cask: &CaskEntry) -> bool {
-    Lifecycle::of(cask, today()).is_some_and(|l| l.disabled)
+    lifecycle(cask, &today()).is_some_and(|status| status.disabled)
 }
 
 /// `DeprecateDisable.message`: `deprecated|disabled because it <reason>.` with
 /// the disable date and the replacement, without a final newline.
 pub fn deprecate_disable_message(cask: &CaskEntry) -> Option<String> {
-    let today = today();
-    Lifecycle::of(cask, today).map(|l| l.message(today))
+    lifecycle(cask, &today()).map(|status| lifecycle_message(&status))
 }
 
 /// `Cask::Info.requirements_info`'s `Required:` line: the `depends_on macos`
@@ -892,7 +818,7 @@ pub fn requirement_display_strings(cask: &CaskEntry) -> Vec<(String, bool)> {
     let host = Host::detect();
     let mut out: Vec<(String, bool)> = Vec::new();
     // `CaskDependent#requirements` collects the architectures first, then
-    // `macos`, then `maximum_macos`.
+    // `linux`, `macos` and `maximum_macos`.
     if let Some(arch) = cask.arch_requirement() {
         let wanted: Vec<String> = match arch {
             Value::String(s) => vec![sym(s).to_string()],
@@ -917,6 +843,13 @@ pub fn requirement_display_strings(cask: &CaskEntry) -> Vec<(String, bool)> {
             };
             out.push((format!("{shown} architecture"), satisfied));
         }
+    }
+    if cask
+        .depends_on_args
+        .as_ref()
+        .is_some_and(|d| d.get(":linux").is_some())
+    {
+        out.push(("Linux".to_string(), cfg!(target_os = "linux")));
     }
     for (requirement, default) in [
         (cask.macos_requirement(), ">="),
@@ -1527,23 +1460,40 @@ pub fn summary(cfg: &Config, cask: &CaskEntry, upgrade: bool) -> String {
     }
 }
 
+/// `Hardware::CPU::ROSETTA_RUNTIME_PATH`.
+const ROSETTA_RUNTIME_PATH: &str = "/Library/Apple/usr/libexec/oah/libRosettaRuntime";
+
 /// Caveats with the API placeholders expanded.
 pub fn caveats(cfg: &Config, dirs: &CaskDirs, cask: &CaskEntry) -> Option<String> {
-    let mut text = cask.caveats_text().map(|t| {
+    let needs_rosetta = cask.caveats_rosetta
+        && Host::detect().arch == crate::platform::Arch::Arm64
+        && !Path::new(ROSETTA_RUNTIME_PATH).exists();
+    caveats_text(cfg, dirs, cask, needs_rosetta)
+}
+
+/// `Cask::DSL::Caveats#to_s`: the cask's own text, then `requires_rosetta`,
+/// which the API leaves out because it depends on the machine.
+fn caveats_text(
+    cfg: &Config,
+    dirs: &CaskDirs,
+    cask: &CaskEntry,
+    needs_rosetta: bool,
+) -> Option<String> {
+    let text = cask.caveats_text().map(|t| {
         cfg.expand_placeholders(&t)
             .replace("$APPDIR", &dirs.appdir.to_string_lossy())
     });
-    if cask.caveats_rosetta && Host::detect().arch == crate::platform::Arch::Arm64 {
-        let rosetta = format!(
-            "{} requires Rosetta 2 to be installed because it is an Intel-only cask.\nTo install Rosetta 2, run:\n  softwareupdate --install-rosetta --agree-to-license",
-            cask.token
-        );
-        text = Some(match text {
-            Some(existing) => format!("{rosetta}\n{existing}"),
-            None => rosetta,
-        });
+    if !needs_rosetta {
+        return text;
     }
-    text
+    let rosetta = format!(
+        "{} was built for Intel Macs and requires Rosetta 2.\nRosetta 2 is difficult to remove. To accept the licence and install it, run:\n  softwareupdate --install-rosetta --agree-to-license\n",
+        cask.token
+    );
+    Some(match text.filter(|t| !t.trim().is_empty()) {
+        Some(own) => format!("{}\n\n{rosetta}", own.trim_end()),
+        None => rosetta,
+    })
 }
 
 /// Path recorded in the receipt's `source.path`.
@@ -1655,9 +1605,7 @@ mod tests {
 
     /// `(disabled, message)` on 2026-06-01.
     fn lifecycle(json: Value) -> Option<(bool, String)> {
-        let cask = cask(json);
-        let today = "2026-06-01".parse().unwrap();
-        Lifecycle::of(&cask, today).map(|l| (l.disabled, l.message(today)))
+        super::lifecycle(&cask(json), "2026-06-01").map(|s| (s.disabled, lifecycle_message(&s)))
     }
 
     #[test]
@@ -1729,7 +1677,7 @@ mod tests {
         assert!(message(":replacement_cask").ends_with(
             "It was disabled on 2026-01-01.\nReplacement:\n  brew install --cask affinity"
         ));
-        assert!(message(":replacement").ends_with("  brew install affinity"));
+        assert!(message(":replacement_formula").ends_with("  brew install --formula affinity"));
     }
 
     #[test]
@@ -1832,6 +1780,38 @@ mod tests {
         std::os::unix::fs::symlink(tmp.path(), staged.join("out")).unwrap();
         assert!(perform_rename(&staged, "Ecamm", "out/Ecamm").is_err());
         assert!(staged.join("Ecamm").is_dir());
+    }
+
+    #[test]
+    fn rosetta_caveat_follows_the_casks_own() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = crate::cask::tests_support::config(tmp.path());
+        let dirs = CaskDirs::resolve(&cfg, &[]);
+        let rosetta = "demo was built for Intel Macs and requires Rosetta 2.\nRosetta 2 is difficult to remove. To accept the licence and install it, run:\n  softwareupdate --install-rosetta --agree-to-license\n";
+        let text = |json: Value, needed: bool| caveats_text(&cfg, &dirs, &cask(json), needed);
+        let plain = serde_json::json!({"caveats_rosetta": true});
+        assert_eq!(text(plain.clone(), true).as_deref(), Some(rosetta));
+        assert_eq!(text(plain, false), None);
+        assert_eq!(
+            text(serde_json::json!({"raw_caveats": "Mind the gap.\n"}), true).unwrap(),
+            format!("Mind the gap.\n\n{rosetta}")
+        );
+    }
+
+    #[test]
+    fn linux_requirement_is_displayed_after_the_architecture() {
+        let shown = |json: Value| {
+            requirement_display_strings(&cask(serde_json::json!({"depends_on_args": json})))
+        };
+        assert_eq!(
+            shown(serde_json::json!({":linux": ":any"})),
+            [("Linux".to_string(), false)]
+        );
+        let names: Vec<String> = shown(serde_json::json!({":linux": ":any", ":arch": ":x86_64"}))
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+        assert_eq!(names, ["x86_64 architecture", "Linux"]);
     }
 
     #[test]
