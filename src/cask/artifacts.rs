@@ -385,13 +385,34 @@ pub fn specs_to_json(specs: &[ArtifactSpec]) -> Vec<Value> {
     specs
         .iter()
         .filter(|s| has_uninstall_phase(&s.kind))
-        .map(|s| {
-            let args: Vec<Value> = s.args.iter().filter(|v| !is_blank(v)).cloned().collect();
-            let mut map = Map::new();
-            map.insert(s.kind.clone(), Value::Array(args));
-            Value::Object(map)
-        })
+        .map(|s| Value::Object(stanza_json(s)))
         .collect()
+}
+
+fn stanza_json(spec: &ArtifactSpec) -> Map<String, Value> {
+    let args: Vec<Value> = spec.args.iter().filter(|v| !is_blank(v)).cloned().collect();
+    Map::from_iter([(spec.kind.clone(), Value::Array(args))])
+}
+
+/// One entry of `Cask#artifacts_list`, with the resolved target that list
+/// gives every relocated artifact.
+pub(super) fn spec_json(
+    cfg: &Config,
+    dirs: &CaskDirs,
+    ctx: &CaskContext,
+    spec: &ArtifactSpec,
+) -> Value {
+    let mut map = stanza_json(spec);
+    let kind = spec.kind.as_str();
+    if (MOVED_KINDS.contains(&kind) || SYMLINKED_KINDS.contains(&kind))
+        && let Ok(target) = artifact_target(cfg, dirs, ctx, spec)
+    {
+        map.insert(
+            "target".into(),
+            Value::String(target.to_string_lossy().into_owned()),
+        );
+    }
+    Value::Object(map)
 }
 
 /// `Object#blank?` for the values `compact_blank` drops.
@@ -621,7 +642,7 @@ pub fn install_specs_with(
 }
 
 /// Whether the artifact class responds to `install_phase`.
-fn has_install_phase(kind: &str) -> bool {
+pub(super) fn has_install_phase(kind: &str) -> bool {
     !matches!(
         kind,
         "uninstall"
@@ -1233,6 +1254,69 @@ fn target_links_to_source(target: &Path, source: &Path) -> bool {
         (Ok(resolved), Ok(source)) => resolved == source,
         _ => false,
     }
+}
+
+/// `(source, target)` of the prefix symlinks among `specs` that still lead
+/// where the install pointed them. The staged directory need not exist.
+pub(super) fn owned_symlinks(
+    cfg: &Config,
+    dirs: &CaskDirs,
+    ctx: &CaskContext,
+    specs: &[ArtifactSpec],
+) -> Vec<(PathBuf, PathBuf)> {
+    specs
+        .iter()
+        .filter(|s| SYMLINKED_KINDS.contains(&s.kind.as_str()))
+        .filter_map(|s| {
+            let source = artifact_source(ctx, s).ok()?;
+            let target = artifact_target(cfg, dirs, ctx, s).ok()?;
+            let link = std::fs::read_link(&target).ok()?;
+            (target.parent()?.join(link) == source).then_some((source, target))
+        })
+        .collect()
+}
+
+/// Put the artifacts of a version back after its replacement failed
+/// (`Cask::Installer#revert_upgrade`). `whole` is false when the version was
+/// not completely taken out: then its installers and steps have not been
+/// undone and must not run again.
+pub(super) fn reinstate_specs(
+    cfg: &Config,
+    dirs: &CaskDirs,
+    specs: &[ArtifactSpec],
+    ctx: &CaskContext,
+    opts: ArtifactOptions,
+    transition: &Transition,
+    whole: bool,
+) -> Result<()> {
+    for spec in specs {
+        let kind = spec.kind.as_str();
+        let moved = MOVED_KINDS.contains(&kind);
+        if !has_install_phase(kind)
+            || skipped_by_options(spec, opts)
+            || !(whole || moved || SYMLINKED_KINDS.contains(&kind))
+        {
+            continue;
+        }
+        // Still installed: the staged copy is the link that was left behind,
+        // and moving that over the artifact would destroy the artifact.
+        if moved && still_installed(cfg, dirs, spec, ctx)? {
+            continue;
+        }
+        install_one(cfg, dirs, spec, ctx, opts, transition)?;
+    }
+    Ok(())
+}
+
+fn still_installed(
+    cfg: &Config,
+    dirs: &CaskDirs,
+    spec: &ArtifactSpec,
+    ctx: &CaskContext,
+) -> Result<bool> {
+    let source = artifact_source(ctx, spec)?;
+    let target = artifact_target(cfg, dirs, ctx, spec)?;
+    Ok(std::fs::read_link(&source).is_ok_and(|link| link == target))
 }
 
 /// Every prefix symlink an installed cask still owns, by target path

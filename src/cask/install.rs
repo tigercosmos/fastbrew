@@ -16,11 +16,15 @@ use crate::model::{CaskEntry, sym};
 use crate::output;
 use crate::platform::{Host, MacOsVersion};
 
-use super::artifacts::{self, ArtifactOptions, ArtifactSpec, CaskContext};
+use super::artifacts::{self, ArtifactOptions, ArtifactSpec, CaskContext, CaskTemp, Transition};
+use super::auto_updates::{self, BundleVersion};
 use super::config::CaskDirs;
 use super::download::DownloadOptions;
 use super::metadata::{self, ReceiptInput};
-use super::{InstalledCask, quarantine, unpack};
+use super::{InstalledCask, directives, perms, quarantine, steps, unpack};
+
+use super::upgrade;
+pub use super::upgrade::{Greedy, is_outdated, upgrade_casks};
 
 #[derive(Debug, Clone, Default)]
 pub struct CaskInstallOptions {
@@ -48,6 +52,8 @@ pub struct CaskInstallOptions {
     /// `--no-quarantine`: do not record the download with LaunchServices, so
     /// the staged app carries no `com.apple.quarantine` attribute.
     pub no_quarantine: bool,
+    /// `--no-quit`: an upgrade leaves running applications alone.
+    pub no_quit: bool,
 }
 
 impl CaskInstallOptions {
@@ -148,121 +154,6 @@ fn print_dry_run(cfg: &Config, casks: &[CaskEntry], opts: &CaskInstallOptions) -
     Ok(())
 }
 
-pub fn upgrade_casks(
-    cfg: &Config,
-    index: &Index,
-    casks: &[CaskEntry],
-    greedy: Greedy,
-    opts: &CaskInstallOptions,
-) -> Result<()> {
-    // An empty list is `brew upgrade --cask` with no arguments: every
-    // installed cask, resolved through the Caskroom's own tokens.
-    let named = !casks.is_empty();
-    let targets: Vec<CaskEntry> = if named {
-        casks.to_vec()
-    } else {
-        super::installed_casks(cfg)
-            .into_iter()
-            .filter_map(|c| crate::resolve::resolve_cask(cfg, index, &c.token).ok())
-            .collect()
-    };
-
-    let mut upgrades: Vec<(CaskEntry, InstalledCask)> = Vec::new();
-    for cask in targets {
-        let Some(installed) = super::installed_cask(cfg, &cask.token) else {
-            if !named {
-                continue;
-            }
-            return Err(Error::user(format!(
-                "Cask '{}' is not installed.",
-                cask.token
-            )));
-        };
-        // `Cask::Upgrade.outdated_casks`: a cask named on the command line is
-        // checked greedily, the sweep over every installed cask is not.
-        let greedy = if named { Greedy::ALL } else { greedy };
-        if !is_outdated(cfg, &cask, &installed, greedy) {
-            // The sweep says nothing about the casks it leaves alone; only
-            // the named form reports why it is skipping one.
-            if named && !opts.quiet {
-                output::opoo(&format!(
-                    "Not upgrading {}, {}",
-                    cask.token,
-                    not_upgrading_reason(&cask)
-                ));
-            }
-            continue;
-        }
-        upgrades.push((cask, installed));
-    }
-
-    // `Cask::Upgrade.outdated_casks`: a pinned cask is never upgraded, and the
-    // ones it drops are reported (as a failure when they were named).
-    let pinned: Vec<String> = upgrades
-        .iter()
-        .filter(|(cask, _)| super::is_pinned(cfg, &cask.token))
-        .map(|(cask, installed)| format!("{} {}", cask.full_token(), installed.version))
-        .collect();
-    upgrades.retain(|(cask, _)| !super::is_pinned(cfg, &cask.token));
-    if !pinned.is_empty() && (!opts.quiet || named) {
-        let message = format!(
-            "Not upgrading {} pinned {}:",
-            pinned.len(),
-            if pinned.len() == 1 {
-                "package"
-            } else {
-                "packages"
-            }
-        );
-        if named {
-            output::ofail(&message);
-        } else {
-            output::opoo(&message);
-        }
-        if !opts.quiet {
-            eprintln!("{}", pinned.join(", "));
-        }
-    }
-
-    if upgrades.is_empty() {
-        return Ok(());
-    }
-    // `Cask::Upgrade.show_upgrade_summary`.
-    output::ohai(&format!(
-        "{} {} outdated {}:",
-        if opts.dry_run {
-            "Would upgrade"
-        } else {
-            "Upgrading"
-        },
-        upgrades.len(),
-        if upgrades.len() == 1 {
-            "package"
-        } else {
-            "packages"
-        }
-    ));
-    for (cask, installed) in &upgrades {
-        println!(
-            "{} {} -> {}",
-            cask.full_token(),
-            installed.version,
-            cask.version.as_deref().unwrap_or("latest")
-        );
-    }
-    if opts.dry_run {
-        return Ok(());
-    }
-
-    for (cask, installed) in &upgrades {
-        let _lock = crate::keg::lock::lock_cask(cfg, &cask.token)?;
-        let dirs =
-            CaskDirs::read_or_resolve(cfg, &installed.config_path(), &opts.explicit_dir_flags);
-        upgrade_cask_entry(cfg, Some(index), &dirs, cask, installed, opts)?;
-    }
-    Ok(())
-}
-
 pub fn fetch_casks(
     cfg: &Config,
     casks: &[CaskEntry],
@@ -310,38 +201,30 @@ pub fn install_cask_entry(
     cask: &CaskEntry,
     opts: &CaskInstallOptions,
 ) -> Result<()> {
-    prelude(cfg, cask)?;
-    if opts.require_sha && !opts.force {
-        verify_has_sha(cask)?;
-    }
-
     let installed = super::installed_cask(cfg, &cask.token);
     if let Some(installed) = &installed
         && !opts.reinstall
-        && !opts.force
         && !opts.upgrade
     {
         if cfg.no_install_upgrade {
             output::opoo(&format!("Cask '{}' is already installed.", cask.token));
             return Ok(());
         }
-        // `cmd/install.rb` hands its named casks to
-        // `Cask::Upgrade.outdated_casks`, which checks each of them greedily.
-        if !is_outdated(cfg, cask, installed, Greedy::ALL) {
-            if !opts.quiet {
-                output::opoo(&format!(
-                    "Not upgrading {}, {}",
-                    cask.token,
-                    not_upgrading_reason(cask)
-                ));
-            }
+        // `cmd/install.rb` hands an installed cask to `Cask::Upgrade`, with
+        // `--force` or without: installing is not reinstalling.
+        if !upgrade::wants_upgrade(cfg, index, cask, installed, Greedy::ALL, true, opts) {
             return Ok(());
         }
-        // `prelude` already ran above; a dry run stops inside `upgrade_installed`
-        // before anything is removed.
-        return upgrade_installed(cfg, index, dirs, cask, installed, opts);
+        if super::is_pinned(cfg, &cask.token) {
+            let pair = (cask.clone(), installed.clone());
+            upgrade::report_pinned(&[&pair], true, opts.quiet);
+            return Ok(());
+        }
+        return upgrade_cask_entry(cfg, index, dirs, cask, installed, opts);
     }
 
+    prelude(cfg, cask)?;
+    check_checksum(cask, opts)?;
     let version = cask.version.clone().unwrap_or_else(|| "latest".to_string());
     if opts.dry_run {
         println!("Would install cask {} {version}", cask.full_token());
@@ -353,154 +236,181 @@ pub fn install_cask_entry(
     let download = super::download::download_cask(cfg, cask, opts.download_options())?;
     install_dependencies(cfg, index, dirs, cask, opts)?;
 
-    match &installed {
-        // `reinstall` and `--force` over an installed version replace it
-        // through the same backup/restore dance an upgrade uses.
-        Some(installed) => replace_installed(cfg, index, cask, installed, opts, &download),
-        None => install_download(cfg, index, dirs, cask, opts, &download, false),
+    if let Some(installed) = &installed {
+        return replace_installed(cfg, index, cask, installed, opts, &download);
     }
+    let mut temp = CaskTemp::new(cfg, &cask.token);
+    let mut ctx = CaskContext::from_entry(cfg, cask);
+    ctx.temp = temp.path().to_path_buf();
+    let job = Job {
+        cfg,
+        index,
+        dirs,
+        cask,
+        opts,
+        download: &download,
+        ctx: &ctx,
+        installed_on_request: !opts.installed_as_dependency,
+    };
+    job.run(&Transition::default(), false)?;
+    println!("{}", summary(cfg, cask, false));
+    temp.complete();
+    Ok(())
 }
 
-/// Stage a fetched container and install its artifacts, purging the version's
-/// files again when any step fails (`Cask::Installer#install`).
-fn install_download(
-    cfg: &Config,
-    index: Option<&Index>,
-    dirs: &CaskDirs,
-    cask: &CaskEntry,
-    opts: &CaskInstallOptions,
-    download: &Path,
-    replacing: bool,
-) -> Result<()> {
-    let ctx = CaskContext::from_entry(cfg, cask);
-    match install_staged(cfg, index, dirs, cask, opts, download, &ctx) {
-        Ok(()) => Ok(()),
-        Err(error) => {
-            // Leave the Caskroom entry itself in place while a predecessor is
-            // backed up inside it.
-            purge_versioned_files(cfg, cask, &ctx, opts.upgrade || replacing);
-            Err(error)
+/// One version on its way into the Caskroom.
+struct Job<'a> {
+    cfg: &'a Config,
+    index: Option<&'a Index>,
+    dirs: &'a CaskDirs,
+    cask: &'a CaskEntry,
+    opts: &'a CaskInstallOptions,
+    download: &'a Path,
+    ctx: &'a CaskContext,
+    installed_on_request: bool,
+}
+
+impl Job<'_> {
+    /// Stage the fetched container and install its artifacts, purging the
+    /// version's files again when any step fails (`Cask::Installer#install`).
+    /// `replacing` keeps the Caskroom entry in place, because a predecessor is
+    /// backed up inside it.
+    fn run(&self, transition: &Transition, replacing: bool) -> Result<()> {
+        if !self.opts.upgrade {
+            super::oh1(&format!("Installing Cask {}", self.cask.token));
         }
+        let outcome = self.install(transition);
+        if outcome.is_err() {
+            purge_versioned_files(self.ctx, replacing);
+        }
+        outcome
+    }
+
+    /// An artifact the options skip (`--no-binaries`) is never installed, so
+    /// it must not reach the receipt either: `uninstall_artifacts` is what a
+    /// later uninstall reverses, and reversing a link this install never made
+    /// would remove whatever else owns that target.
+    fn specs(&self) -> Vec<ArtifactSpec> {
+        wanted_specs(self.cfg, self.dirs, self.cask, self.opts)
+    }
+
+    fn install(&self, transition: &Transition) -> Result<()> {
+        let Job {
+            cfg,
+            dirs,
+            cask,
+            opts,
+            ctx,
+            ..
+        } = *self;
+        let specs = self.specs();
+        stage(cfg, cask, self.download, &ctx.staged_path, opts.verbose)?;
+
+        let metadata_dir = ctx.caskroom_path.join(super::METADATA_SUBDIR);
+        let mut input = ReceiptInput {
+            cask,
+            metadata_subdir: metadata_dir.join(&ctx.version).join(super::new_timestamp()),
+            receipt_path: metadata_dir.join("INSTALL_RECEIPT.json"),
+            config_path: metadata_dir.join("config.json"),
+            uninstall_artifacts: artifacts::specs_to_json(&specs),
+            installed_on_request: self.installed_on_request,
+            origin: metadata::Origin::of(cfg, self.index, cask),
+            runtime_dependencies: runtime_dependencies(cfg, self.index, cask),
+            bundle: BundleVersion::default(),
+        };
+        // `save_caskfile` drops the timestamp directory the previous install left.
+        let previous_metadata =
+            super::installed_cask(cfg, &cask.token).and_then(|c| c.metadata_path);
+        metadata::write_caskfile(
+            &input,
+            metadata::caskfile_artifact_list(cfg, dirs, ctx, cask, &specs),
+            previous_metadata.as_deref(),
+        )?;
+
+        // The records are part of the same transaction as the artifacts: the
+        // caller purges the staged files and the version metadata when this
+        // returns an error, so an app that is already in the app directory has
+        // to come back out first. Otherwise the install leaves a running app
+        // that nothing on disk says is installed.
+        artifacts::install_specs_with(
+            cfg,
+            dirs,
+            &specs,
+            ctx,
+            opts.artifact_options(),
+            transition,
+            |adopted| {
+                input.bundle = installed_bundle(cfg, dirs, ctx, cask, &specs, adopted);
+                self.write_records(&input)
+            },
+        )?;
+
+        if let Some(caveats) = caveats(cfg, dirs, cask) {
+            output::ohai("Caveats");
+            println!("{caveats}");
+        }
+        Ok(())
+    }
+
+    /// `Cask::Installer#save_config_file`, `#save_download_sha` and
+    /// `Cask::Tab#write`: everything that records the install on disk.
+    fn write_records(&self, input: &ReceiptInput<'_>) -> Result<()> {
+        metadata::write_config(
+            self.cfg,
+            self.dirs,
+            &input.config_path,
+            &self.opts.explicit_dir_flags,
+        )?;
+        if self.cask.is_latest() {
+            crate::keg::atomic_write(
+                &self
+                    .ctx
+                    .caskroom_path
+                    .join(super::METADATA_SUBDIR)
+                    .join("LATEST_DOWNLOAD_SHA256"),
+                super::download::file_sha256(self.download)?.as_bytes(),
+            )?;
+        }
+        metadata::write_receipt(input)
     }
 }
 
-fn install_staged(
+fn wanted_specs(
     cfg: &Config,
-    index: Option<&Index>,
     dirs: &CaskDirs,
     cask: &CaskEntry,
     opts: &CaskInstallOptions,
-    download: &Path,
-    ctx: &CaskContext,
-) -> Result<()> {
-    let version = cask.version.clone().unwrap_or_else(|| "latest".to_string());
-    output::ohai(&format!("Installing Cask {}", cask.token));
-    // An artifact the options skip (`--no-binaries`) is never installed, so it
-    // must not reach the receipt either: `uninstall_artifacts` is what a later
-    // uninstall reverses, and reversing a link this install never made would
-    // remove whatever else owns that target.
-    let specs: Vec<ArtifactSpec> = artifacts::artifact_specs(cfg, dirs, cask)
+) -> Vec<ArtifactSpec> {
+    artifacts::artifact_specs(cfg, dirs, cask)
         .into_iter()
         .filter(|spec| !artifacts::skipped_by_options(spec, opts.artifact_options()))
-        .collect();
-    let uninstall_artifacts = artifacts::specs_to_json(&specs);
-
-    stage(cfg, cask, download, &ctx.staged_path, opts.verbose)?;
-
-    let input = ReceiptInput {
-        cask,
-        metadata_subdir: ctx
-            .caskroom_path
-            .join(super::METADATA_SUBDIR)
-            .join(&version)
-            .join(super::new_timestamp()),
-        receipt_path: ctx
-            .caskroom_path
-            .join(super::METADATA_SUBDIR)
-            .join("INSTALL_RECEIPT.json"),
-        config_path: ctx
-            .caskroom_path
-            .join(super::METADATA_SUBDIR)
-            .join("config.json"),
-        uninstall_artifacts,
-        installed_on_request: !opts.installed_as_dependency,
-        tap_git_head: index.map(|i| i.metadata().cask_tap_git_head.clone()),
-        api_path: Some(api_file_path(cfg)),
-        runtime_dependencies: runtime_dependencies(cask),
-    };
-    // `save_caskfile` drops the timestamp directory the previous install left.
-    let previous_metadata = super::installed_cask(cfg, &cask.token).and_then(|c| c.metadata_path);
-    metadata::write_caskfile(&input, previous_metadata.as_deref())?;
-
-    artifacts::install_specs(cfg, dirs, &specs, ctx, opts.artifact_options())?;
-
-    // The records are part of the same transaction as the artifacts: the caller
-    // purges the staged files and the version metadata when this returns an
-    // error, so an app that is already in the app directory has to come back
-    // out first. Otherwise the install leaves a running app that nothing on
-    // disk says is installed, and `uninstall` reports it as not installed.
-    if let Err(error) = write_install_records(cfg, dirs, cask, opts, &input, download, ctx) {
-        if let Err(revert) =
-            artifacts::uninstall_specs(cfg, dirs, &specs, ctx, false, opts.artifact_options())
-        {
-            output::opoo(&format!(
-                "Reversing the artifacts of {} after a failed install also failed: {revert}",
-                cask.token
-            ));
-        }
-        return Err(error);
-    }
-
-    if let Some(caveats) = caveats(cfg, dirs, cask) {
-        output::ohai("Caveats");
-        println!("{caveats}");
-    }
-    println!("{}", summary(cfg, cask, opts.upgrade));
-    Ok(())
+        .collect()
 }
 
-/// `Cask::Installer#save_config_file`, `Cask::Tab#write` and
-/// `#save_download_sha`: everything that records the install on disk.
-fn write_install_records(
+/// The version `Tab.create` records for an app that updates itself. An app
+/// that was adopted says nothing about what the cask installs.
+fn installed_bundle(
     cfg: &Config,
     dirs: &CaskDirs,
-    cask: &CaskEntry,
-    opts: &CaskInstallOptions,
-    input: &ReceiptInput<'_>,
-    download: &Path,
     ctx: &CaskContext,
-) -> Result<()> {
-    metadata::write_config(cfg, dirs, &input.config_path, &opts.explicit_dir_flags)?;
-    metadata::write_receipt(input)?;
-    if cask.is_latest() {
-        crate::keg::atomic_write(
-            &ctx.caskroom_path
-                .join(super::METADATA_SUBDIR)
-                .join("LATEST_DOWNLOAD_SHA256"),
-            super::download::file_sha256(download)?.as_bytes(),
-        )?;
+    cask: &CaskEntry,
+    specs: &[ArtifactSpec],
+    adopted: &[PathBuf],
+) -> BundleVersion {
+    if !auto_updates::is_auto_updates_app(cask) {
+        return BundleVersion::default();
     }
-    Ok(())
+    artifacts::moved_targets(cfg, dirs, ctx, specs)
+        .into_iter()
+        .find(|(kind, _)| kind == "app")
+        .filter(|(_, target)| !adopted.contains(target))
+        .and_then(|(_, target)| BundleVersion::of_app(&target))
+        .unwrap_or_default()
 }
 
 /// Install the new version, then purge the predecessor
 /// (`Cask::Upgrade.upgrade_cask`).
 pub fn upgrade_cask_entry(
-    cfg: &Config,
-    index: Option<&Index>,
-    dirs: &CaskDirs,
-    cask: &CaskEntry,
-    installed: &InstalledCask,
-    opts: &CaskInstallOptions,
-) -> Result<()> {
-    if !opts.dry_run {
-        prelude(cfg, cask)?;
-    }
-    upgrade_installed(cfg, index, dirs, cask, installed, opts)
-}
-
-/// `upgrade_cask_entry` without the `prelude` its callers have already run.
-fn upgrade_installed(
     cfg: &Config,
     index: Option<&Index>,
     dirs: &CaskDirs,
@@ -523,8 +433,10 @@ fn upgrade_installed(
     opts.upgrade = true;
     opts.reinstall = false;
 
-    output::ohai(&format!("Upgrading {}", cask.token));
+    super::oh1(&format!("Upgrading {}", cask.token));
     println!("  {} -> {version}", installed.version);
+    prelude(cfg, cask)?;
+    check_checksum(cask, &opts)?;
 
     // `Cask::Upgrade.upgrade_cask` fetches the new version first, so a failed
     // download leaves the installed one running.
@@ -561,65 +473,171 @@ fn replace_installed(
     let opts = &opts;
     let dirs = &CaskDirs::resolve(cfg, &opts.explicit_dir_flags);
 
-    let predecessor_specs = installed_specs(cfg, &predecessor_dirs, installed, Some(cask));
-    let predecessor_ctx = installed_context(cfg, installed);
-    let predecessor_opts = ArtifactOptions {
-        force: true,
+    let mut temp = CaskTemp::new(cfg, &cask.token);
+    let mut old_ctx = installed_context(cfg, installed);
+    let mut new_ctx = CaskContext::from_entry(cfg, cask);
+    old_ctx.temp = temp.path().to_path_buf();
+    new_ctx.temp = temp.path().to_path_buf();
+    let old_specs = installed_specs(cfg, &predecessor_dirs, installed, Some(cask));
+    let new_specs = wanted_specs(cfg, dirs, cask, opts);
+    let old_targets = artifacts::moved_targets(cfg, &predecessor_dirs, &old_ctx, &old_specs);
+    let new_targets = artifacts::moved_targets(cfg, dirs, &new_ctx, &new_specs);
+
+    let approval = (opts.upgrade && !opts.no_quarantine)
+        .then(|| quarantine::Approval::of_apps(&app_paths(&old_targets)));
+    // `uninstall_existing_cask` always forces; an upgrade does so only with
+    // `--force`, so an app that has gone missing stops it.
+    let old_opts = ArtifactOptions {
+        force: opts.force || !opts.upgrade,
         ..opts.artifact_options()
     };
+    let transition = |counterpart: &[(String, PathBuf)]| Transition {
+        upgrade: opts.upgrade,
+        reinstall: !opts.upgrade,
+        skip_missing: !opts.upgrade,
+        counterpart: Some(counterpart.to_vec()),
+        no_quit: opts.no_quit,
+        ..Transition::default()
+    };
+    let outgoing = transition(&new_targets);
+    let job = Job {
+        cfg,
+        index,
+        dirs,
+        cask,
+        opts,
+        download,
+        ctx: &new_ctx,
+        installed_on_request: if opts.upgrade {
+            metadata::receipt_installed_on_request(&installed.receipt_path())
+        } else {
+            !opts.installed_as_dependency
+        },
+    };
+
+    // Nothing has changed yet, so a refusal here needs no way back.
+    if opts.upgrade {
+        check_app_management(&app_paths(&old_targets))?;
+    } else {
+        super::oh1(&format!("Uninstalling Cask {}", installed.token));
+    }
 
     // Reversing the predecessor's artifacts is already destructive: an
     // `uninstall` directive that fails halfway has moved the app out of the
     // app directory, so the revert has to cover this step and the backup
     // rename as well, not just the install of the replacement.
+    let records = Records::read(installed);
     let mut backup: Option<Backup> = None;
     let outcome = (|| -> Result<()> {
-        artifacts::uninstall_specs(
+        artifacts::uninstall_specs_with(
             cfg,
             &predecessor_dirs,
-            &predecessor_specs,
-            &predecessor_ctx,
+            &old_specs,
+            &old_ctx,
             opts.zap,
-            predecessor_opts,
+            old_opts,
+            &outgoing,
         )?;
         backup = Some(Backup::create(installed)?);
-        install_download(cfg, index, dirs, cask, opts, download, true)
+        job.run(&transition(&old_targets), true)
     })();
 
-    match outcome {
-        Ok(()) => {
-            // `Cask::Installer#finalize_upgrade`.
-            if opts.upgrade {
-                output::ohai(&format!(
-                    "Purging files for version {} of Cask {}",
-                    installed.version, cask.token
-                ));
-            }
-            if let Some(backup) = &backup {
-                backup.purge();
-            }
-            Ok(())
+    if let Err(error) = outcome {
+        // `Cask::Installer#revert_upgrade`: the predecessor was working, so
+        // put its staged files, metadata and artifacts back.
+        output::opoo(&format!("Reverting upgrade for Cask {}", cask.token));
+        if let Some(backup) = &backup {
+            backup.restore();
         }
-        Err(error) => {
-            // `Cask::Installer#revert_upgrade`: the predecessor was working, so
-            // put its staged files, metadata and artifacts back.
-            output::opoo(&format!("Reverting upgrade for Cask {}", cask.token));
-            if let Some(backup) = &backup {
-                backup.restore();
-            }
-            if let Err(rollback) = artifacts::install_specs(
-                cfg,
-                &predecessor_dirs,
-                &predecessor_specs,
-                &predecessor_ctx,
-                predecessor_opts,
-            ) {
-                output::opoo(&format!(
-                    "Rolling back the failed upgrade of {} also failed: {rollback}",
-                    cask.token
-                ));
-            }
-            Err(error)
+        records.restore();
+        if let Err(rollback) = artifacts::reinstate_specs(
+            cfg,
+            &predecessor_dirs,
+            &old_specs,
+            &old_ctx,
+            old_opts,
+            &transition(&new_targets),
+            backup.is_some(),
+        ) {
+            output::opoo(&format!(
+                "Rolling back the failed upgrade of {} also failed: {rollback}",
+                cask.token
+            ));
+        }
+        return Err(error);
+    }
+
+    if let Some(approval) = approval {
+        approval.pass_on(&cask.token, &app_paths(&new_targets), opts.verbose);
+    }
+    // `Cask::Installer#finalize_upgrade`.
+    output::ohai(&format!(
+        "Purging files for version {} of Cask {}",
+        installed.version, cask.token
+    ));
+    if let Some(backup) = &backup {
+        backup.purge();
+    }
+    println!("{}", summary(cfg, cask, opts.upgrade));
+    temp.complete();
+    if opts.upgrade {
+        directives::reopen(&outgoing.reopen.take(), &app_paths(&new_targets));
+    }
+    Ok(())
+}
+
+fn app_paths(targets: &[(String, PathBuf)]) -> Vec<PathBuf> {
+    targets
+        .iter()
+        .filter(|(kind, _)| kind == "app")
+        .map(|(_, target)| target.clone())
+        .collect()
+}
+
+/// The start of `Cask::Installer#start_upgrade`: from Ventura on, macOS may
+/// refuse to change an app that belongs to someone else, even with `sudo`.
+fn check_app_management(apps: &[PathBuf]) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    if Host::detect().macos.is_none_or(|v| v.major < 13) {
+        return Ok(());
+    }
+    for app in apps {
+        let Ok(metadata) = std::fs::symlink_metadata(app) else {
+            continue;
+        };
+        if metadata.is_dir() && metadata.uid() != nix::unistd::geteuid().as_raw() {
+            perms::check_app_management(app, "upgrade")?;
+        }
+    }
+    Ok(())
+}
+
+/// The records an install overwrites in place, kept until it has succeeded.
+struct Records(Vec<(PathBuf, Option<Vec<u8>>)>);
+
+impl Records {
+    fn read(installed: &InstalledCask) -> Records {
+        Records(
+            [
+                installed.config_path(),
+                installed.receipt_path(),
+                installed.download_sha_path(),
+            ]
+            .into_iter()
+            .map(|path| {
+                let bytes = std::fs::read(&path).ok();
+                (path, bytes)
+            })
+            .collect(),
+        )
+    }
+
+    fn restore(&self) {
+        for (path, bytes) in &self.0 {
+            let _ = match bytes {
+                Some(bytes) => crate::keg::atomic_write(path, bytes),
+                None => std::fs::remove_file(path),
+            };
         }
     }
 }
@@ -649,7 +667,7 @@ impl Backup {
             (&backup.metadata, &backup.metadata_backup),
         ] {
             // A backup left behind by an interrupted run is stale.
-            let _ = unpack::remove_path(to);
+            perms::remove(to)?;
             if (from.exists() || from.is_symlink())
                 && let Err(error) = std::fs::rename(from, to)
             {
@@ -670,15 +688,24 @@ impl Backup {
             if !backup.is_dir() {
                 continue;
             }
-            let _ = unpack::remove_path(original);
-            let _ = std::fs::rename(backup, original);
+            let _ = perms::remove(original);
+            if let Err(error) = std::fs::rename(backup, original) {
+                output::opoo(&format!(
+                    "Could not restore '{}' from '{}': {error}",
+                    original.display(),
+                    backup.display()
+                ));
+            }
         }
     }
 
     /// `Cask::Installer#purge_backed_up_versioned_files`.
     fn purge(&self) {
-        let _ = unpack::remove_path(&self.staged_backup);
-        let _ = unpack::remove_path(&self.metadata_backup);
+        for path in [&self.staged_backup, &self.metadata_backup] {
+            if let Err(error) = perms::remove(path) {
+                output::opoo(&format!("Could not remove '{}': {error}", path.display()));
+            }
+        }
     }
 }
 
@@ -701,10 +728,25 @@ pub fn verify_has_sha(cask: &CaskEntry) -> Result<()> {
     )))
 }
 
+/// What `Cask::Download#fetch` checks before it downloads anything.
+fn check_checksum(cask: &CaskEntry, opts: &CaskInstallOptions) -> Result<()> {
+    if opts.require_sha {
+        return verify_has_sha(cask);
+    }
+    let from_api = cask.tap_string.as_deref() == Some("homebrew/cask");
+    if from_api && cask.sha256.as_deref().is_none_or(str::is_empty) {
+        return Err(Error::user(format!(
+            "Cask '{}' does not have a sha256 checksum defined for this platform.\nAdd an appropriate `depends_on` stanza if the cask does not support this platform.",
+            cask.token
+        )));
+    }
+    Ok(())
+}
+
 /// `Cask::Installer#prelude`.
 pub fn prelude(cfg: &Config, cask: &CaskEntry) -> Result<()> {
-    check_deprecate_disable(cask)?;
     check_conflicts(cfg, cask)?;
+    check_deprecate_disable(cask)?;
     check_requirements(cask)
 }
 
@@ -713,14 +755,15 @@ pub fn check_deprecate_disable(cask: &CaskEntry) -> Result<()> {
     let Some(message) = deprecate_disable_message(cask) else {
         return Ok(());
     };
-    let full = format!("{} has been {message}", cask.token);
-    // `DeprecateDisable.type` reports a deprecation first, and only a
-    // disabling refuses the install.
-    if cask.deprecate_args.is_some() {
-        output::opoo(&full);
-        return Ok(());
+    if is_disabled(cask) {
+        // `CaskCannotBeInstalledError`.
+        return Err(Error::user(format!(
+            "Cask '{}' has been {message}",
+            cask.token
+        )));
     }
-    Err(Error::user(full))
+    output::opoo(&format!("{} has been {message}", cask.token));
+    Ok(())
 }
 
 /// `DeprecateDisable::CASK_DEPRECATE_DISABLE_REASONS`: the sentence each
@@ -733,45 +776,114 @@ fn cask_reason(symbol: &str) -> Option<&'static str> {
         "no_longer_meets_criteria" => "no longer meets the criteria for acceptable casks",
         "unmaintained" => "is not maintained upstream",
         "fails_gatekeeper_check" => "does not pass the macOS Gatekeeper check",
+        // `Cask::DSL#deprecate!` and `#disable!` rename this one.
+        "unsigned" => "does not pass the macOS Gatekeeper check",
         "unreachable" => "is no longer reliably reachable upstream",
         _ => return None,
     })
 }
 
-/// `DeprecateDisable.message`: `deprecated|disabled because it <reason>!`,
-/// plus the disable date in the tense the date calls for.
-pub fn deprecate_disable_message(cask: &CaskEntry) -> Option<String> {
-    // `DeprecateDisable.type` reports a deprecation before a disabling.
-    let (kind, args) = match (&cask.deprecate_args, &cask.disable_args) {
-        (Some(args), _) => ("deprecated", args),
-        (None, Some(args)) => ("disabled", args),
-        (None, None) => return None,
-    };
-    Some(format!("{kind}{}", because(args)))
+/// What `deprecate!` and `disable!` come to today (`Cask::DSL#deprecate!`,
+/// `#disable!`): a date that has not come yet only announces the change.
+struct Lifecycle<'a> {
+    disabled: bool,
+    /// The arguments that hold the reason and the replacement.
+    args: Option<&'a Value>,
+    deprecation_date: Option<chrono::NaiveDate>,
+    disable_date: Option<chrono::NaiveDate>,
 }
 
-fn because(args: &Value) -> String {
-    let reason = args.get(":because").and_then(Value::as_str).map(|r| {
-        let symbol = sym(r);
-        cask_reason(symbol)
-            .map(str::to_string)
-            .unwrap_or_else(|| symbol.replace('_', " "))
-    });
-    let date = args.get(":date").and_then(Value::as_str);
-    let when = date.map(|date| {
-        let past = date < chrono::Local::now().format("%Y-%m-%d").to_string().as_str();
-        if past {
-            format!(" It was disabled on {date}.")
-        } else {
-            format!(" It will be disabled on {date}.")
-        }
-    });
-    match (reason, when) {
-        (Some(reason), Some(when)) => format!(" because it {reason}!{when}"),
-        (Some(reason), None) => format!(" because it {reason}!"),
-        (None, Some(when)) => format!("!{when}"),
-        (None, None) => "!".to_string(),
+impl<'a> Lifecycle<'a> {
+    fn of(cask: &'a CaskEntry, today: chrono::NaiveDate) -> Option<Lifecycle<'a>> {
+        let date = |args: &Option<Value>| {
+            args.as_ref()?
+                .get(":date")?
+                .as_str()?
+                .parse::<chrono::NaiveDate>()
+                .ok()
+        };
+        let deprecation_date = date(&cask.deprecate_args);
+        let disable_date = date(&cask.disable_args);
+        let due = |date: Option<chrono::NaiveDate>| date.is_none_or(|d| d <= today);
+        let deprecated = cask
+            .deprecate_args
+            .as_ref()
+            .filter(|_| due(deprecation_date));
+        let (disabled, args) = match &cask.disable_args {
+            Some(args) if due(disable_date) => (true, Some(args)),
+            // A cask with a disable date ahead of it is deprecated until then,
+            // unless `deprecate!` has its own date for that.
+            Some(args) if cask.deprecate_args.is_none() => (false, Some(args)),
+            _ => (false, deprecated),
+        };
+        args.is_some().then_some(Lifecycle {
+            disabled,
+            args,
+            deprecation_date,
+            disable_date,
+        })
     }
+
+    fn message(&self, today: chrono::NaiveDate) -> String {
+        let status = if self.disabled {
+            "disabled"
+        } else {
+            "deprecated"
+        };
+        let text = |key: &str| self.args.and_then(|a| a.get(key)).and_then(Value::as_str);
+        let mut message = match text(":because") {
+            Some(reason) => {
+                let sentence = reason
+                    .strip_prefix(':')
+                    .map(|symbol| cask_reason(symbol).unwrap_or(symbol))
+                    .unwrap_or(reason);
+                format!("{status} because it {sentence}.")
+            }
+            None => format!("{status}."),
+        };
+        if let Some(date) = self.disable_date {
+            message.push_str(&if self.disabled {
+                format!(" It was disabled on {date}.")
+            } else {
+                format!(" It will be disabled on {date}.")
+            });
+        } else if let Some(estimate) = self
+            .deprecation_date
+            .and_then(|d| d.checked_add_months(chrono::Months::new(12)))
+            .filter(|d| *d >= today)
+        {
+            message.push_str(&format!(" The estimated disable date is {estimate}."));
+        }
+        let both = text(":replacement");
+        let formula = text(":replacement_formula").or(both);
+        let cask = text(":replacement_cask").or(both);
+        let replacement = match (formula, cask) {
+            (Some(formula), Some(cask)) if formula == cask => Some(formula.to_string()),
+            (Some(formula), _) => Some(format!("--formula {formula}")),
+            (None, Some(cask)) => Some(format!("--cask {cask}")),
+            (None, None) => None,
+        };
+        if let Some(replacement) = replacement {
+            message.push_str(&format!("\nReplacement:\n  brew install {replacement}"));
+        }
+        message
+    }
+}
+
+fn today() -> chrono::NaiveDate {
+    chrono::Local::now().date_naive()
+}
+
+/// `Cask#disabled?`.
+pub fn is_disabled(cask: &CaskEntry) -> bool {
+    Lifecycle::of(cask, today()).is_some_and(|l| l.disabled)
+}
+
+/// `DeprecateDisable.message`: `deprecated|disabled because it <reason>.` with
+/// the disable date and the replacement, without a final newline.
+pub fn deprecate_disable_message(cask: &CaskEntry) -> Option<String> {
+    let today = today();
+    Lifecycle::of(cask, today).map(|l| l.message(today))
 }
 
 /// `Cask::Info.requirements_info`'s `Required:` line: the `depends_on macos`
@@ -849,39 +961,69 @@ pub fn check_conflicts(cfg: &Config, cask: &CaskEntry) -> Result<()> {
     let Some(conflicts) = &cask.conflicts_with_args else {
         return Ok(());
     };
-    let list = |key: &str| -> Vec<String> {
-        match conflicts.get(key) {
-            Some(Value::String(s)) => vec![s.clone()],
-            Some(Value::Array(a)) => a
-                .iter()
-                .filter_map(Value::as_str)
-                .map(str::to_string)
-                .collect(),
-            _ => vec![],
-        }
+    // `Cask::DSL::ConflictsWith` knows casks only.
+    let tokens: Vec<&str> = match conflicts.get(":cask") {
+        Some(Value::String(s)) => vec![s],
+        Some(Value::Array(a)) => a.iter().filter_map(Value::as_str).collect(),
+        _ => vec![],
     };
-    for token in list(":cask") {
-        if super::installed_cask(cfg, &token).is_some() {
+    for token in tokens {
+        if super::installed_cask(cfg, token).is_some() {
             return Err(Error::user(format!(
-                "Cask '{}' conflicts with '{token}'.",
-                cask.token
-            )));
-        }
-    }
-    for name in list(":formula") {
-        if !crate::keg::installed_kegs(cfg, &name).is_empty() {
-            return Err(Error::user(format!(
-                "Cask '{}' conflicts with '{name}'.",
-                cask.token
+                "Cask '{}' conflicts with '{}'.",
+                cask.token,
+                super::token_from_full_token(token)
             )));
         }
     }
     Ok(())
 }
 
-/// `Cask::Installer#check_requirements`: macOS version and architecture.
+/// `AbstractArtifact#requires_sudo?`: the kind of the first artifact that
+/// cannot be installed without `sudo`.
+fn sudo_artifact(cask: &CaskEntry) -> Option<String> {
+    cask.artifacts()
+        .into_iter()
+        .find(|artifact| match artifact.kind.as_str() {
+            "pkg" | "keyboard_layout" => true,
+            "installer" => artifacts::spread(&artifact.args)
+                .iter()
+                .any(|arg| arg.pointer("/:script/:sudo") == Some(&Value::Bool(true))),
+            "preflight_steps" | "postflight_steps" => {
+                steps::sudo_required(&steps::steps_from_args(&artifacts::spread(&artifact.args)))
+            }
+            _ => false,
+        })
+        .map(|artifact| artifact.kind)
+}
+
+/// `Cask::Installer#check_requirements`: the operating system and its version,
+/// the architecture, and `sudo`.
 pub fn check_requirements(cask: &CaskEntry) -> Result<()> {
     let host = Host::detect();
+    let requires = |key: &str| {
+        cask.depends_on_args
+            .as_ref()
+            .is_some_and(|d| d.get(key).is_some())
+    };
+    if requires(":linux") && !requires(":macos") {
+        return Err(Error::user(format!(
+            "{}: This cask requires Linux.",
+            cask.token
+        )));
+    }
+    let from_api = cask.tap_string.as_deref() == Some("homebrew/cask");
+    if from_api
+        && !cask
+            .artifacts()
+            .iter()
+            .any(|a| a.kind == "stage_only" || artifacts::has_install_phase(&a.kind))
+    {
+        return Err(Error::user(format!(
+            "{}: This cask is not available on macOS.",
+            cask.token
+        )));
+    }
     if let Some(requirement) = cask.macos_requirement()
         && let Some(current) = host.macos
         && let Some(message) = macos_requirement_error(requirement, ">=", current)
@@ -927,6 +1069,14 @@ pub fn check_requirements(cask: &CaskEntry) -> Result<()> {
                     .join(", ")
             )));
         }
+    }
+    if let Some(kind) = sudo_artifact(cask)
+        && !perms::sudo_available()
+    {
+        return Err(Error::user(format!(
+            "{}: The {kind} artifact requires sudo, but sudo is unavailable or HOMEBREW_NO_SUDO is set.",
+            cask.token
+        )));
     }
     Ok(())
 }
@@ -1088,6 +1238,10 @@ fn install_dependencies(
         .filter(|token| super::installed_cask(cfg, token).is_none())
         .collect();
     if formulae.is_empty() && casks.is_empty() {
+        let any = !cask.formula_dependencies().is_empty() || !cask.cask_dependencies().is_empty();
+        if any && opts.dependency_chain.is_empty() {
+            println!("All dependencies satisfied.");
+        }
         return Ok(());
     }
 
@@ -1114,6 +1268,8 @@ fn install_dependencies(
                 let dependency = crate::resolve::resolve_cask(cfg, index, token)?;
                 let mut dep_opts = opts.clone();
                 dep_opts.installed_as_dependency = true;
+                // `--force` is for the cask that was named.
+                dep_opts.force = false;
                 dep_opts.reinstall = false;
                 dep_opts.upgrade = false;
                 dep_opts
@@ -1148,34 +1304,115 @@ fn install_dependencies(
     Ok(())
 }
 
-/// `Cask::Tab.runtime_deps_hash`.
-fn runtime_dependencies(cask: &CaskEntry) -> Value {
+/// `Cask::Tab.runtime_deps_hash`: every dependency, direct or not, with the
+/// version its definition has.
+fn runtime_dependencies(cfg: &Config, index: Option<&Index>, cask: &CaskEntry) -> Value {
+    let mut found = Dependencies::default();
+    found.visit_cask(cfg, index, cask);
     let mut map = serde_json::Map::new();
-    let casks = cask.cask_dependencies();
-    if !casks.is_empty() {
-        map.insert(
-            "cask".into(),
-            Value::Array(
-                casks
-                    .into_iter()
-                    .map(|token| serde_json::json!({"full_name": token, "declared_directly": true}))
-                    .collect(),
-            ),
-        );
+    if !found.casks.is_empty() {
+        let direct = cask.cask_dependencies();
+        let entries = found.casks.iter().map(|(name, version)| {
+            serde_json::json!({
+                "full_name": name,
+                "version": version,
+                "declared_directly": direct.contains(name),
+            })
+        });
+        map.insert("cask".into(), entries.collect());
     }
-    let formulae = cask.formula_dependencies();
-    if !formulae.is_empty() {
-        map.insert(
-            "formula".into(),
-            Value::Array(
-                formulae
-                    .into_iter()
-                    .map(|name| serde_json::json!({"full_name": name, "declared_directly": true}))
-                    .collect(),
-            ),
-        );
+    if !found.formulae.is_empty() {
+        let direct = cask.formula_dependencies();
+        let entries = found.formulae.iter().map(|formula| {
+            let name = formula.full_name();
+            serde_json::to_value(crate::model::receipt::RuntimeDependency {
+                version: formula.stable_version.clone().unwrap_or_default(),
+                revision: formula.revision,
+                bottle_rebuild: Some(formula.bottle_rebuild),
+                pkg_version: formula.pkg_version(),
+                declared_directly: direct.contains(&name),
+                compatibility_version: formula.compatibility_version.map(Into::into),
+                full_name: name,
+            })
+            .unwrap_or_default()
+        });
+        map.insert("formula".into(), entries.collect());
     }
     Value::Object(map)
+}
+
+/// `Utils::TopologicalHash.graph_package_dependencies`, flattened: each
+/// package's dependencies in the order the packages are reached.
+#[derive(Default)]
+struct Dependencies {
+    casks: Vec<(String, String)>,
+    formulae: Vec<crate::model::FormulaEntry>,
+    visited: std::collections::HashSet<String>,
+}
+
+impl Dependencies {
+    fn visit_cask(&mut self, cfg: &Config, index: Option<&Index>, cask: &CaskEntry) {
+        if !self.visited.insert(format!("cask {}", cask.full_token())) {
+            return;
+        }
+        let Some(index) = index else {
+            return;
+        };
+        let formulae: Vec<_> = cask
+            .formula_dependencies()
+            .iter()
+            .filter_map(|name| crate::resolve::resolve_formula(cfg, index, name).ok())
+            .collect();
+        let casks: Vec<CaskEntry> = cask
+            .cask_dependencies()
+            .iter()
+            .filter_map(|token| crate::resolve::resolve_cask(cfg, index, token).ok())
+            .collect();
+        self.add_formulae(&formulae);
+        for cask in &casks {
+            let name = cask.full_token();
+            if !self.casks.iter().any(|(known, _)| *known == name) {
+                self.casks
+                    .push((name, cask.version.clone().unwrap_or_default()));
+            }
+        }
+        for formula in &formulae {
+            self.visit_formula(cfg, index, formula);
+        }
+        for cask in &casks {
+            self.visit_cask(cfg, Some(index), cask);
+        }
+    }
+
+    fn visit_formula(&mut self, cfg: &Config, index: &Index, formula: &crate::model::FormulaEntry) {
+        if !self
+            .visited
+            .insert(format!("formula {}", formula.full_name()))
+        {
+            return;
+        }
+        let options = crate::deps::DepOptions {
+            include_optional: true,
+            ..Default::default()
+        };
+        let found: Vec<_> = crate::deps::entry_dependency_names(index, formula, options, true)
+            .iter()
+            .filter_map(|name| crate::resolve::resolve_dependency(cfg, index, name, formula).ok())
+            .collect();
+        self.add_formulae(&found);
+        for formula in &found {
+            self.visit_formula(cfg, index, formula);
+        }
+    }
+
+    fn add_formulae(&mut self, formulae: &[crate::model::FormulaEntry]) {
+        for formula in formulae {
+            let name = formula.full_name();
+            if !self.formulae.iter().any(|f| f.full_name() == name) {
+                self.formulae.push(formula.clone());
+            }
+        }
+    }
 }
 
 // ------------------------------------------------------------ staging
@@ -1189,43 +1426,102 @@ fn stage(
     staged: &Path,
     verbose: bool,
 ) -> Result<()> {
+    super::ensure_caskroom(cfg)?;
     if let Some(parent) = staged.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    if staged.exists() || staged.is_symlink() {
-        unpack::remove_path(staged)?;
-    }
+    perms::remove(staged)?;
     unpack::unpack_container_args(cfg, download, cask.container_args.as_ref(), staged, verbose)?;
-    quarantine::propagate(download, staged)
+    quarantine::propagate(download, staged)?;
+    for (from, to) in rename_operations(cask) {
+        perform_rename(staged, &from, &to)?;
+    }
+    Ok(())
+}
+
+/// The `rename` stanzas, as `(from, to)`.
+fn rename_operations(cask: &CaskEntry) -> Vec<(String, String)> {
+    cask.renames
+        .as_ref()
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|pair| {
+            let pair = pair.as_array()?;
+            Some((
+                pair.first()?.as_str()?.to_string(),
+                pair.get(1)?.as_str()?.to_string(),
+            ))
+        })
+        .collect()
+}
+
+/// `Cask::DSL::Rename#perform_rename`: give a staged file whose name changes
+/// from release to release the name the artifacts use.
+fn perform_rename(staged: &Path, from: &str, to: &str) -> Result<()> {
+    for path in [from, to] {
+        if path.starts_with('/') || path.split('/').any(|part| part == "..") {
+            return Err(Error::user(
+                "'rename' requires paths within the staged cask",
+            ));
+        }
+    }
+    let source = if from.contains('*') {
+        // The Caskroom path itself is not a pattern.
+        let root = glob::Pattern::escape(&staged.to_string_lossy());
+        directives::glob_paths(&format!("{root}/{from}"))
+            .into_iter()
+            .next()
+    } else {
+        Some(staged.join(from)).filter(|path| path.exists())
+    };
+    let Some(source) = source else {
+        return Ok(());
+    };
+    let target = staged.join(to);
+    for path in [&source, &target] {
+        if path
+            .ancestors()
+            .skip(1)
+            .take_while(|parent| *parent != staged)
+            .any(Path::is_symlink)
+        {
+            return Err(Error::user("'rename' path contains a symlink"));
+        }
+    }
+    if let Some(parent) = target.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::rename(&source, &target)?;
+    Ok(())
 }
 
 /// `Cask::Installer#purge_versioned_files` for a failed install.
-fn purge_versioned_files(cfg: &Config, cask: &CaskEntry, ctx: &CaskContext, upgrade: bool) {
+fn purge_versioned_files(ctx: &CaskContext, replacing: bool) {
     output::ohai(&format!(
         "Purging files for version {} of Cask {}",
-        ctx.version, cask.token
+        ctx.version, ctx.token
     ));
-    let _ = unpack::remove_path(&ctx.staged_path);
-    let versioned = ctx
-        .caskroom_path
-        .join(super::METADATA_SUBDIR)
-        .join(&ctx.version);
-    let _ = std::fs::remove_dir_all(&versioned);
-    if !upgrade {
-        let _ = std::fs::remove_dir(ctx.caskroom_path.join(super::METADATA_SUBDIR));
+    let metadata = ctx.caskroom_path.join(super::METADATA_SUBDIR);
+    for path in [&ctx.staged_path, &metadata.join(&ctx.version)] {
+        if let Err(error) = perms::remove(path) {
+            output::opoo(&format!("Could not remove '{}': {error}", path.display()));
+        }
+    }
+    if !replacing {
+        let _ = std::fs::remove_dir(&metadata);
         let _ = std::fs::remove_dir(&ctx.caskroom_path);
     }
-    let _ = cfg;
 }
 
 /// `Cask::Installer#summary`.
 pub fn summary(cfg: &Config, cask: &CaskEntry, upgrade: bool) -> String {
     let verb = if upgrade { "upgraded" } else { "installed" };
     if cfg.no_emoji {
-        format!("{} was successfully {verb}!", cask.token)
+        format!("{} was successfully {verb}.", cask.token)
     } else {
         format!(
-            "{}  {} was successfully {verb}!",
+            "{}  {} was successfully {verb}.",
             cfg.install_badge, cask.token
         )
     }
@@ -1259,95 +1555,13 @@ pub fn api_file_path(cfg: &Config) -> String {
         .into_owned()
 }
 
-/// `--greedy`, `--greedy-latest` and `--greedy-auto-updates`: which of the
-/// casks that keep themselves current an outdated check still considers.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct Greedy {
-    /// `--greedy`: both of the below.
-    pub all: bool,
-    /// `--greedy-latest`: `version :latest` casks.
-    pub latest: bool,
-    /// `--greedy-auto-updates`: `auto_updates true` casks.
-    pub auto_updates: bool,
-}
-
-impl Greedy {
-    /// What `Cask::Upgrade.outdated_casks` uses for a cask named on the
-    /// command line (`outdated?(greedy: true)`).
-    pub const ALL: Greedy = Greedy {
-        all: true,
-        latest: true,
-        auto_updates: true,
-    };
-
-    fn latest(self) -> bool {
-        self.all || self.latest
-    }
-
-    fn auto_updates(self) -> bool {
-        self.all || self.auto_updates
-    }
-}
-
-/// `Cask#outdated_version`, restricted to what the internal API can answer.
-pub fn is_outdated(
-    cfg: &Config,
-    cask: &CaskEntry,
-    installed: &InstalledCask,
-    greedy: Greedy,
-) -> bool {
-    match cask.version.as_deref() {
-        None => false,
-        // A `version :latest` cask carries no version to compare, so Homebrew
-        // fetches the container again and compares its checksum.
-        Some("latest") => greedy.latest() && outdated_download_sha(cfg, cask, installed),
-        Some(version) if version == installed.version => false,
-        // An `auto_updates` cask updates itself; Homebrew leaves it alone
-        // unless the check is greedy.
-        Some(_) => greedy.auto_updates() || !cask.auto_updates,
-    }
-}
-
-/// `Cask#outdated_download_sha?`: fetch the container and compare its sha256
-/// with `LATEST_DOWNLOAD_SHA256`, recorded when the cask was installed. A
-/// missing record, or a download that cannot be checksummed, counts as
-/// outdated exactly as `checksumable?` returning false does.
-///
-/// `Cask#new_download_sha` downloads with `verify_download_integrity: false`,
-/// which for a `:latest` cask means asking the server rather than trusting the
-/// cache: the container it carries is the only thing that can have changed, so
-/// a cached copy always answers "not outdated" and the cask can never be
-/// upgraded again.
-fn outdated_download_sha(cfg: &Config, cask: &CaskEntry, installed: &InstalledCask) -> bool {
-    let recorded = std::fs::read_to_string(installed.download_sha_path())
-        .map(|s| s.trim().to_string())
-        .unwrap_or_default();
-    if recorded.is_empty() {
-        return true;
-    }
-    super::download::download_cask(
-        cfg,
-        cask,
-        DownloadOptions {
-            quiet: true,
-            // A check never changes what is installed, so it never needs to
-            // touch the download's quarantine metadata either.
-            no_quarantine: true,
-            refresh: true,
-        },
-    )
-    .and_then(|path| super::download::file_sha256(&path))
-    .map(|current| current != recorded)
-    .unwrap_or(true)
-}
-
-/// `Cask::Upgrade.outdated_casks`' wording for a named cask it is skipping.
-fn not_upgrading_reason(cask: &CaskEntry) -> &'static str {
-    if cask.is_latest() {
-        "the downloaded artifact has not changed"
-    } else {
-        "the latest version is already installed"
-    }
+/// The artifacts recorded for an installed cask: the installed caskfile's
+/// `artifacts` key overrides the receipt.
+pub(super) fn recorded_artifacts(installed: &InstalledCask) -> Option<Vec<Value>> {
+    installed
+        .caskfile_path()
+        .and_then(|p| metadata::caskfile_artifacts(&p))
+        .or_else(|| metadata::receipt_uninstall_artifacts(&installed.receipt_path()))
 }
 
 /// Artifacts of an installed cask, preferring the recorded ones so an uninstall
@@ -1358,21 +1572,12 @@ pub fn installed_specs(
     installed: &InstalledCask,
     entry: Option<&CaskEntry>,
 ) -> Vec<ArtifactSpec> {
-    let recorded = metadata::receipt_uninstall_artifacts(&installed.receipt_path());
-    let recorded = match installed
-        .caskfile_path()
-        .and_then(|p| metadata::caskfile_artifacts(&p))
-    {
-        // The installed caskfile's `artifacts` key overrides the receipt.
-        Some(list) => list,
-        None => recorded,
-    };
-    if !recorded.is_empty() {
-        return artifacts::artifact_specs_from_receipt(cfg, dirs, &recorded);
-    }
-    match entry {
-        Some(entry) => artifacts::artifact_specs(cfg, dirs, entry),
-        None => vec![],
+    match (recorded_artifacts(installed), entry) {
+        // An empty list is an answer too: the current definition may name
+        // files that this version never installed.
+        (Some(recorded), _) => artifacts::artifact_specs_from_receipt(cfg, dirs, &recorded),
+        (None, Some(entry)) => artifacts::artifact_specs(cfg, dirs, entry),
+        (None, None) => vec![],
     }
 }
 
@@ -1448,39 +1653,185 @@ mod tests {
         assert_eq!(pretty_name("golden_gate"), "Golden Gate");
     }
 
+    /// `(disabled, message)` on 2026-06-01.
+    fn lifecycle(json: Value) -> Option<(bool, String)> {
+        let cask = cask(json);
+        let today = "2026-06-01".parse().unwrap();
+        Lifecycle::of(&cask, today).map(|l| (l.disabled, l.message(today)))
+    }
+
     #[test]
     fn deprecation_and_disabling() {
-        let deprecated = cask(serde_json::json!({
-            "deprecate_args": {":date": "2999-01-01", ":because": ":discontinued"}
-        }));
-        assert!(check_deprecate_disable(&deprecated).is_ok());
+        // Deprecated, with the date `disable!` has set for the end.
+        let both = |disable: &str| {
+            lifecycle(serde_json::json!({
+                "deprecate_args": {":date": "2025-06-11", ":because": ":unmaintained"},
+                "disable_args": {":date": disable, ":because": ":discontinued"}
+            }))
+            .unwrap()
+        };
         assert_eq!(
-            deprecate_disable_message(&deprecated).unwrap(),
-            "deprecated because it is discontinued upstream! It will be disabled on 2999-01-01."
+            both("2026-06-11"),
+            (
+                false,
+                "deprecated because it is not maintained upstream. It will be disabled on 2026-06-11.".into()
+            )
+        );
+        // Disabled wins once its day has come, and that day counts.
+        assert_eq!(
+            both("2026-06-01"),
+            (
+                true,
+                "disabled because it is discontinued upstream. It was disabled on 2026-06-01."
+                    .into()
+            )
         );
 
-        // A date that has passed is reported in the past tense.
+        // `disable!` alone deprecates until its date.
+        assert_eq!(
+            lifecycle(serde_json::json!({
+                "disable_args": {":date": "2026-09-01", ":because": ":unsigned"}
+            })),
+            Some((
+                false,
+                "deprecated because it does not pass the macOS Gatekeeper check. It will be disabled on 2026-09-01.".into()
+            ))
+        );
+
+        // Without a disable date there is an estimate, while it is ahead.
+        let alone = |date: &str| {
+            lifecycle(serde_json::json!({
+                "deprecate_args": {":date": date, ":because": "has a better successor"}
+            }))
+        };
+        assert_eq!(
+            alone("2026-01-31").unwrap().1,
+            "deprecated because it has a better successor. The estimated disable date is 2027-01-31."
+        );
+        assert_eq!(
+            alone("2024-01-31").unwrap().1,
+            "deprecated because it has a better successor."
+        );
+        // A deprecation that has not started says nothing.
+        assert_eq!(alone("2026-06-02"), None);
+        assert_eq!(lifecycle(serde_json::json!({})), None);
+    }
+
+    #[test]
+    fn replacements_are_suggested() {
+        let message = |key: &str| {
+            lifecycle(serde_json::json!({
+                "disable_args": {":date": "2026-01-01", ":because": ":discontinued", key: "affinity"}
+            }))
+            .unwrap()
+            .1
+        };
+        assert!(message(":replacement_cask").ends_with(
+            "It was disabled on 2026-01-01.\nReplacement:\n  brew install --cask affinity"
+        ));
+        assert!(message(":replacement").ends_with("  brew install affinity"));
+    }
+
+    #[test]
+    fn only_a_disabled_cask_is_refused() {
         let disabled = cask(serde_json::json!({
             "disable_args": {":date": "2025-01-01", ":because": ":discontinued"}
         }));
-        let error = check_deprecate_disable(&disabled).unwrap_err().to_string();
         assert_eq!(
-            error,
-            "demo has been disabled because it is discontinued upstream! It was disabled on 2025-01-01."
+            check_deprecate_disable(&disabled).unwrap_err().to_string(),
+            "Cask 'demo' has been disabled because it is discontinued upstream. It was disabled on 2025-01-01."
         );
-
-        // A reason the table does not know keeps its own words.
-        let other = cask(serde_json::json!({
-            "disable_args": {":because": ":some_other_reason"}
+        let announced = cask(serde_json::json!({
+            "disable_args": {":date": "2999-01-01", ":because": ":discontinued"}
         }));
+        assert!(check_deprecate_disable(&announced).is_ok());
+    }
+
+    #[test]
+    fn unusable_casks_are_refused_before_the_download() {
+        let refusal = |json: Value| check_requirements(&cask(json)).err().map(|e| e.to_string());
         assert_eq!(
-            deprecate_disable_message(&other).unwrap(),
-            "disabled because it some other reason!"
+            refusal(serde_json::json!({"depends_on_args": {":linux": ":any"}})).unwrap(),
+            "demo: This cask requires Linux."
         );
         assert_eq!(
-            deprecate_disable_message(&cask(serde_json::json!({}))),
-            None
+            refusal(serde_json::json!({"tap_string": "homebrew/cask"})).unwrap(),
+            "demo: This cask is not available on macOS."
         );
+        // `sudo` counts as unavailable in unit tests.
+        let sudo = |artifact: Value| refusal(serde_json::json!({"raw_artifacts": [artifact]}));
+        assert_eq!(
+            sudo(serde_json::json!([":pkg", ["Demo.pkg"]])).unwrap(),
+            "demo: The pkg artifact requires sudo, but sudo is unavailable or HOMEBREW_NO_SUDO is set."
+        );
+        assert!(
+            sudo(
+                serde_json::json!([":installer", {":script": {":executable": "x", ":sudo": true}}])
+            )
+            .is_some()
+        );
+        assert!(
+            sudo(serde_json::json!([":postflight_steps", {":steps": [{":type": "run", ":sudo": true}]}]))
+                .is_some()
+        );
+        for harmless in [
+            serde_json::json!([":app", ["Demo.app"]]),
+            serde_json::json!([":installer", {":script": {":executable": "x"}}]),
+            serde_json::json!([":installer", {":manual": "Setup.app"}]),
+            serde_json::json!([":uninstall_postflight_steps", {":steps": [{":type": "run", ":sudo": true}]}]),
+        ] {
+            assert_eq!(sudo(harmless.clone()), None, "{harmless}");
+        }
+    }
+
+    #[test]
+    fn checksums_are_required() {
+        let check = |json: Value, require_sha: bool| {
+            let opts = CaskInstallOptions {
+                require_sha,
+                force: true,
+                ..Default::default()
+            };
+            check_checksum(&cask(json), &opts)
+                .err()
+                .map(|e| e.to_string())
+        };
+        let unchecked = serde_json::json!({"sha256": ":no_check", "tap_string": "homebrew/cask"});
+        assert_eq!(check(unchecked.clone(), false), None);
+        // Not even `--force` lifts `--require-sha`.
+        assert!(check(unchecked, true).unwrap().contains("--require-sha"));
+        assert!(
+            check(serde_json::json!({"tap_string": "homebrew/cask"}), false)
+                .unwrap()
+                .starts_with(
+                    "Cask 'demo' does not have a sha256 checksum defined for this platform."
+                )
+        );
+    }
+
+    #[test]
+    fn renames_staged_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let staged = tmp.path().join("a[b]/1.0");
+        std::fs::create_dir_all(staged.join("Ecamm 5")).unwrap();
+        std::fs::write(staged.join("Tool_Un12.pkg"), "x").unwrap();
+        for (from, to) in [
+            ("Tool_Un*.pkg", "sub/Uninstall.pkg"),
+            ("Ecamm*/", "Ecamm/"),
+            ("absent", "x"),
+            ("absent*", "x"),
+        ] {
+            perform_rename(&staged, from, to).unwrap();
+        }
+        assert!(staged.join("sub/Uninstall.pkg").is_file());
+        assert!(staged.join("Ecamm").is_dir());
+        assert!(!staged.join("x").exists());
+
+        assert!(perform_rename(&staged, "../x", "y").is_err());
+        assert!(perform_rename(&staged, "Ecamm", "/tmp/y").is_err());
+        std::os::unix::fs::symlink(tmp.path(), staged.join("out")).unwrap();
+        assert!(perform_rename(&staged, "Ecamm", "out/Ecamm").is_err());
+        assert!(staged.join("Ecamm").is_dir());
     }
 
     #[test]
@@ -1600,34 +1951,22 @@ mod tests {
     }
 
     #[test]
-    fn not_upgrading_wording() {
-        assert_eq!(
-            not_upgrading_reason(&cask(serde_json::json!({"version": "1.0"}))),
-            "the latest version is already installed"
-        );
-        assert_eq!(
-            not_upgrading_reason(&cask(serde_json::json!({"version": "latest"}))),
-            "the downloaded artifact has not changed"
-        );
-    }
-
-    #[test]
     fn summary_line() {
         let tmp = tempfile::tempdir().unwrap();
         let mut cfg = crate::cask::tests_support::config(tmp.path());
         let cask = cask(serde_json::json!({"version": "1.0"}));
         assert_eq!(
             summary(&cfg, &cask, false),
-            "🍺  demo was successfully installed!"
+            "🍺  demo was successfully installed."
         );
         assert_eq!(
             summary(&cfg, &cask, true),
-            "🍺  demo was successfully upgraded!"
+            "🍺  demo was successfully upgraded."
         );
         cfg.no_emoji = true;
         assert_eq!(
             summary(&cfg, &cask, false),
-            "demo was successfully installed!"
+            "demo was successfully installed."
         );
     }
 
@@ -1636,8 +1975,10 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let cfg = crate::cask::tests_support::config(tmp.path());
         let conflicting = cask(serde_json::json!({
-            "conflicts_with_args": {":cask": ["other"]}
+            "conflicts_with_args": {":cask": ["other"], ":formula": ["jq"]}
         }));
+        // Homebrew has no conflicts between a cask and a formula.
+        std::fs::create_dir_all(cfg.cellar.join("jq/1.8.2")).unwrap();
         assert!(check_conflicts(&cfg, &conflicting).is_ok());
 
         let meta = cfg

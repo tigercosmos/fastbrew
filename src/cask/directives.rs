@@ -782,6 +782,30 @@ fn quit(bundle_ids: &[String], transition: &Transition) {
     }
 }
 
+/// `Cask::Upgrade.reopen_apps_after_upgrade`: open what [`quit`] closed, once
+/// LaunchServices knows the new version.
+pub(super) fn reopen(bundle_ids: &[String], apps: &[PathBuf]) {
+    if bundle_ids.is_empty() || !automation_allowed() {
+        return;
+    }
+    const LSREGISTER: &str = "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister";
+    for app in apps.iter().filter(|app| app.exists()) {
+        let _ = Tool::new(LSREGISTER).args(["-f"]).args([app]).output();
+    }
+    output::ohai(&format!(
+        "Reopening {} closed during upgrade:",
+        output::plural(bundle_ids.len() as u64, "application")
+    ));
+    for bundle_id in bundle_ids {
+        println!("{bundle_id}");
+        // A clean environment: the app must not inherit this one.
+        let _ = Command::new("/usr/bin/open")
+            .args(["-b", bundle_id])
+            .env_clear()
+            .status();
+    }
+}
+
 /// `directives[:signal] = Array(directives[:signal]).flatten.each_slice(2)`.
 fn signal_pairs(value: &Value) -> Vec<(String, String)> {
     fn flatten(value: &Value, out: &mut Vec<String>) {

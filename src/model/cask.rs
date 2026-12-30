@@ -36,6 +36,7 @@ pub struct CaskEntry {
     pub renames: Option<Value>,
     pub languages: Vec<String>,
     pub language_variations: Option<Value>,
+    pub incompatible: bool,
 }
 
 /// `CaskName` is the display name (`names[0]`).

@@ -24,6 +24,7 @@ pub mod quarantine;
 pub mod steps;
 pub mod uninstall;
 pub mod unpack;
+pub mod upgrade;
 
 use std::path::{Path, PathBuf};
 
@@ -45,6 +46,15 @@ pub fn backup_path(path: &Path) -> PathBuf {
     let mut name = path.file_name().unwrap_or_default().to_os_string();
     name.push(BACKUP_SUFFIX);
     path.with_file_name(name)
+}
+
+/// `oh1`: the heading of one package's part of the output.
+pub(crate) fn oh1(title: &str) {
+    println!(
+        "{} {}",
+        crate::output::green("==>"),
+        crate::output::bold(title)
+    );
 }
 
 /// Installed cask discovered in the Caskroom.
@@ -355,7 +365,8 @@ pub(crate) mod tests_support {
             download_concurrency: 1,
             cleanup_max_age_days: 120,
             curl_retries: 0,
-            cask_opts: vec![],
+            // Without this the app directory is the real `/Applications`.
+            cask_opts: vec![format!("--appdir={}/Applications", root.display())],
             brew_path: None,
             no_delegate: true,
             require_sandbox: false,

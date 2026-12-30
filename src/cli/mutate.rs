@@ -115,6 +115,12 @@ pub struct InstallArgs {
     /// Quarantine a cask's download and staged files (the default).
     #[arg(long, conflicts_with = "no_quarantine")]
     pub quarantine: bool,
+    /// Install without marking the package as installed on request.
+    #[arg(long)]
+    pub as_dependency: bool,
+    /// Remove all files associated with a cask before reinstalling it.
+    #[arg(long)]
+    pub zap: bool,
     #[arg(long, value_name = "path")]
     pub appdir: Option<String>,
     #[arg(long, value_name = "path")]
@@ -151,7 +157,7 @@ pub fn install(ctx: &Ctx, args: &InstallArgs, reinstall: bool) -> Result<()> {
             quiet: ctx.quiet,
             verbose: ctx.verbose,
             reinstall,
-            on_request: true,
+            on_request: !args.as_dependency,
             build_from_source: args.build_from_source,
             head: args.head,
             keep_tmp: args.keep_tmp,
@@ -176,20 +182,8 @@ fn cask_options(ctx: &Ctx, args: &InstallArgs, reinstall: bool) -> CaskInstallOp
     // `cask_options`: the switches come from the command line first, then
     // from `HOMEBREW_CASK_OPTS`.
     let env = &ctx.cfg.cask_opts;
-    let binaries = if args.binaries {
-        Some(true)
-    } else if args.no_binaries {
-        Some(false)
-    } else {
-        crate::cask::config::bool_flag(env, "binaries")
-    };
-    let quarantine = if args.quarantine {
-        Some(true)
-    } else if args.no_quarantine {
-        Some(false)
-    } else {
-        crate::cask::config::bool_flag(env, "quarantine")
-    };
+    let binaries = switch(ctx, args.binaries, args.no_binaries, "binaries");
+    let quarantine = switch(ctx, args.quarantine, args.no_quarantine, "quarantine");
     CaskInstallOptions {
         force: args.force,
         adopt: args.adopt,
@@ -202,11 +196,21 @@ fn cask_options(ctx: &Ctx, args: &InstallArgs, reinstall: bool) -> CaskInstallOp
         skip_binaries: binaries == Some(false),
         require_sha: args.require_sha
             || crate::cask::config::bool_flag(env, "require-sha").unwrap_or(false),
-        installed_as_dependency: false,
-        zap: false,
+        installed_as_dependency: args.as_dependency,
+        zap: args.zap,
         upgrade: false,
         dependency_chain: Vec::new(),
         no_quarantine: quarantine == Some(false),
+        no_quit: false,
+    }
+}
+
+/// A cask switch: the command line first, then `HOMEBREW_CASK_OPTS`.
+fn switch(ctx: &Ctx, on: bool, off: bool, name: &str) -> Option<bool> {
+    match (on, off) {
+        (true, _) => Some(true),
+        (_, true) => Some(false),
+        _ => crate::cask::config::bool_flag(&ctx.cfg.cask_opts, name),
     }
 }
 
@@ -237,6 +241,21 @@ pub struct UpgradeArgs {
     /// Quarantine a cask's download and staged files (the default).
     #[arg(long, conflicts_with = "no_quarantine")]
     pub quarantine: bool,
+    /// Do not quit running cask applications.
+    #[arg(long)]
+    pub no_quit: bool,
+    /// Skip installing cask dependencies.
+    #[arg(long)]
+    pub skip_cask_deps: bool,
+    /// Require all casks to have a checksum.
+    #[arg(long)]
+    pub require_sha: bool,
+    /// Disable linking of a cask's helper executables.
+    #[arg(long)]
+    pub no_binaries: bool,
+    /// Enable linking of a cask's helper executables (the default).
+    #[arg(long, conflicts_with = "no_binaries")]
+    pub binaries: bool,
 }
 
 pub fn upgrade(ctx: &Ctx, args: &UpgradeArgs) -> Result<()> {
@@ -262,19 +281,18 @@ pub fn upgrade(ctx: &Ctx, args: &UpgradeArgs) -> Result<()> {
         crate::ops::upgrade::upgrade_formulae(&ctx.cfg, index, &formulae, &opts)?;
     }
     if want_casks && (args.names.is_empty() || !casks.is_empty()) {
-        let quarantine = if args.quarantine {
-            Some(true)
-        } else if args.no_quarantine {
-            Some(false)
-        } else {
-            crate::cask::config::bool_flag(&ctx.cfg.cask_opts, "quarantine")
-        };
+        let quarantine = switch(ctx, args.quarantine, args.no_quarantine, "quarantine");
+        let binaries = switch(ctx, args.binaries, args.no_binaries, "binaries");
         let opts = CaskInstallOptions {
             force: args.force,
             dry_run: args.dry_run,
             quiet: ctx.quiet,
             verbose: ctx.verbose,
             no_quarantine: quarantine == Some(false),
+            no_quit: args.no_quit || crate::cask::perms::env_flag("HOMEBREW_NO_UPGRADE_QUIT_CASKS"),
+            skip_cask_deps: args.skip_cask_deps,
+            require_sha: switch(ctx, args.require_sha, false, "require-sha") == Some(true),
+            skip_binaries: binaries == Some(false),
             ..Default::default()
         };
         let greedy = crate::cask::install::Greedy {
@@ -315,6 +333,14 @@ pub fn uninstall(ctx: &Ctx, args: &UninstallArgs) -> Result<()> {
         kind_of(args.formula, args.cask),
         Some("uninstall"),
     )?;
+    if !args.ignore_dependencies
+        && let Some(message) = crate::cask::uninstall::dependents_message(&ctx.cfg, index, &casks)
+    {
+        output::ofail(&message);
+        if !args.dry_run {
+            return Ok(());
+        }
+    }
     if !formulae.is_empty() {
         let opts = UninstallOptions {
             force: args.force,

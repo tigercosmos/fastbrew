@@ -199,6 +199,10 @@ pub fn outdated_casks(
         Some(n) if !n.is_empty() => n.to_vec(),
         _ => crate::deps::installed_cask_tokens(cfg),
     };
+    let greedy = crate::cask::upgrade::Greedy {
+        all: greedy,
+        ..Default::default()
+    };
     let mut out = Vec::new();
     for requested in candidates {
         // A tap-qualified request (`user/repo/token`) names the Caskroom entry
@@ -211,47 +215,52 @@ pub fn outdated_casks(
         let Some(installed_version) = installed_cask_version(cfg, &token) else {
             continue;
         };
+        let greedy = greedy.with_env(&token);
         // Core casks come straight from the index; a cask installed from a
         // tap is resolved through the tap recorded in its receipt, like
         // `Caskroom.casks` loading each installed cask.
-        let (current, is_latest, auto_updates) = match index.cask_index(&token) {
-            Some(i) if !requested.contains('/') => (
-                index.cask_version_at(i).to_string(),
-                index.cask_is_latest_at(i),
-                index.cask_auto_updates_at(i),
-            ),
-            _ => {
+        let from_index = index
+            .cask_index(&token)
+            .filter(|_| !requested.contains('/'));
+        if let Some(i) = from_index
+            && index.cask_version_at(i) == installed_version
+            && !index.cask_is_latest_at(i)
+        {
+            continue;
+        }
+        let entry = match from_index {
+            Some(i) => index.cask_at(i),
+            None => {
                 let reference = if requested.contains('/') {
                     requested.clone()
                 } else {
                     crate::deps::installed_cask_reference(cfg, &token)
                 };
-                match crate::resolve::resolve_cask(cfg, index, &reference) {
-                    Ok(entry) => (
-                        entry.version.clone().unwrap_or_default(),
-                        entry.is_latest(),
-                        entry.auto_updates,
-                    ),
-                    Err(_) => continue,
-                }
+                crate::resolve::resolve_cask(cfg, index, &reference).ok()
             }
         };
-        if current.is_empty() {
+        let Some(entry) = entry else {
+            continue;
+        };
+        let current = entry.version.clone().unwrap_or_default();
+        if current.is_empty() || crate::cask::install::is_disabled(&entry) {
             continue;
         }
-        if is_latest {
+        let outdated = if entry.is_latest() {
             // `version :latest` casks only count with `--greedy`; Homebrew then
             // compares the download sha, which fastbrew cannot do offline.
-            if !greedy {
-                continue;
-            }
+            greedy.all
         } else {
-            // An `auto_updates` cask updates itself, so it is only reported
-            // with `--greedy`.
-            let same = installed_version == current;
-            if same || (auto_updates && !greedy) {
-                continue;
+            match crate::cask::installed_cask(cfg, &token) {
+                Some(installed) => {
+                    crate::cask::upgrade::versioned_outdated(cfg, &entry, &installed, greedy)
+                }
+                // Nothing records what is installed: only the versions count.
+                None => installed_version != current && (greedy.all || !entry.auto_updates),
             }
+        };
+        if !outdated {
+            continue;
         }
         out.push(OutdatedCask {
             token,
