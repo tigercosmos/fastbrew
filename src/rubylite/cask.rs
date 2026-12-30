@@ -12,7 +12,7 @@ use super::scanner::{Line, find_block_end, logical_lines};
 use super::value::{Args, RValue, parse_args};
 
 /// Stanzas that take a list of paths plus optional keyword arguments.
-const PATH_ARTIFACTS: [&str; 22] = [
+const PATH_ARTIFACTS: [&str; 26] = [
     "app",
     "binary",
     "manpage",
@@ -35,17 +35,26 @@ const PATH_ARTIFACTS: [&str; 22] = [
     "vst3_plugin",
     "audio_unit_plugin",
     "keyboard_layout",
+    "internet_plugin",
+    "pwsh_completion",
+    "command_wrapper",
+    "generate_completions_from_executable",
 ];
 
 /// Stanzas whose single argument is a hash of directives.
 const HASH_ARTIFACTS: [&str; 3] = ["uninstall", "zap", "installer"];
 
-/// Blocks of arbitrary Ruby that fastbrew cannot evaluate.
-const RUBY_BLOCKS: [&str; 4] = [
+/// Blocks of Ruby that fastbrew cannot evaluate. The `*_steps` blocks only
+/// reach it as data, through the API.
+const RUBY_BLOCKS: [&str; 8] = [
     "preflight",
     "postflight",
     "uninstall_preflight",
     "uninstall_postflight",
+    "preflight_steps",
+    "postflight_steps",
+    "uninstall_preflight_steps",
+    "uninstall_postflight_steps",
 ];
 
 #[derive(Debug, Clone)]
@@ -277,6 +286,27 @@ impl Parser<'_> {
                     self.entry.raw_caveats = Some(Json::String(s));
                 }
             }
+            "rename" => {
+                let pair: Vec<Json> = args
+                    .positional
+                    .iter()
+                    .filter_map(RValue::to_text)
+                    .map(Json::String)
+                    .collect();
+                if let Json::Array(renames) = self
+                    .entry
+                    .renames
+                    .get_or_insert_with(|| Json::Array(vec![]))
+                {
+                    renames.push(Json::Array(pair));
+                }
+            }
+            "stage_only" => self.entry.raw_artifacts.push(Json::Array(vec![
+                Json::String(":stage_only".into()),
+                Json::Array(vec![Json::Bool(true)]),
+            ])),
+            // Its content is a script to interpolate, which needs Ruby.
+            "generated_script" => self.has_ruby_blocks = true,
             _ if HASH_ARTIFACTS.contains(&head) => {
                 let value = RValue::Hash(args.kwargs.clone()).to_json();
                 self.entry

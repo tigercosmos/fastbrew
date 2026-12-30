@@ -427,6 +427,62 @@ fn unparseable_files_need_delegation() {
     let ruby = "cask \"x\" do\n  version \"1\"\n  url \"https://e/x-1.zip\"\n  \
                 postflight do\n    system_command \"/bin/ls\"\n  end\n  app \"X.app\"\nend\n";
     assert!(parse_cask_source(ruby, "x", "user/repo", &tag("arm64_tahoe")).is_err());
+    // Neither can what would otherwise be left out of the install.
+    for stanza in [
+        "postflight_steps do\n    touch \"x\"\n  end",
+        "generated_script \"x.sh\", content: \"y\"",
+    ] {
+        let cask = format!(
+            "cask \"x\" do\n  version \"1\"\n  url \"https://e/x-1.zip\"\n  {stanza}\n  app \"X.app\"\nend\n"
+        );
+        assert!(parse_cask_source(&cask, "x", "user/repo", &tag("arm64_tahoe")).is_err());
+    }
+}
+
+#[test]
+fn parses_cask_stanzas_that_shape_the_staged_files() {
+    let text = r##"cask "x" do
+  version "1"
+  sha256 :no_check
+  url "https://e/x-1.zip"
+  rename "x-*.bin", "x.bin"
+  rename "y", "z"
+  stage_only true
+  command_wrapper "x", executable: "#{appdir}/X.app/Contents/MacOS/X"
+  generate_completions_from_executable "x", "completion", shells: [:bash, :zsh]
+end
+"##;
+    let cask = parse_cask_source(text, "x", "user/repo", &tag("arm64_tahoe")).unwrap();
+    assert_eq!(
+        cask.renames,
+        Some(json!([["x-*.bin", "x.bin"], ["y", "z"]]))
+    );
+    let artifacts: Vec<_> = cask
+        .artifacts()
+        .iter()
+        .map(|a| (a.kind.clone(), crate::cask::artifacts::spread(&a.args)))
+        .collect();
+    assert_eq!(
+        artifacts,
+        [
+            ("stage_only".to_string(), vec![json!(true)]),
+            (
+                "command_wrapper".to_string(),
+                vec![
+                    json!("x"),
+                    json!({":executable": "$APPDIR/X.app/Contents/MacOS/X"})
+                ]
+            ),
+            (
+                "generate_completions_from_executable".to_string(),
+                vec![
+                    json!("x"),
+                    json!("completion"),
+                    json!({":shells": [":bash", ":zsh"]})
+                ]
+            ),
+        ]
+    );
 }
 
 #[test]
