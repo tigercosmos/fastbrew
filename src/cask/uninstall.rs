@@ -75,16 +75,15 @@ fn uninstall_cask(cfg: &Config, entry: &CaskEntry, opts: CaskUninstallOptions) -
         ));
         return Ok(());
     }
+    let dirs = CaskDirs::read_or_resolve(cfg, &installed.config_path(), &[]);
     // A dry run changes nothing, so it needs no lock.
     if opts.dry_run {
-        println!("Would uninstall Cask {token}");
-        return Ok(());
+        return uninstall_installed_cask(cfg, &dirs, &installed, Some(entry), opts);
     }
     let _lock = crate::keg::lock::lock_cask(cfg, token)?;
     if super::is_pinned(cfg, token) {
         super::unpin(cfg, token)?;
     }
-    let dirs = CaskDirs::read_or_resolve(cfg, &installed.config_path(), &[]);
     // The resolved entry carries the current artifact list; a cask that has
     // left the API resolves from the Caskroom, so it stays removable.
     uninstall_installed_cask(cfg, &dirs, &installed, Some(entry), opts)
@@ -149,6 +148,10 @@ pub fn uninstall_installed_cask(
     opts: CaskUninstallOptions,
 ) -> Result<()> {
     let token = &installed.token;
+    if opts.dry_run {
+        println!("Would uninstall Cask {token}");
+        return Ok(());
+    }
     let specs = install::installed_specs(cfg, dirs, installed, entry);
     let mut temp = CaskTemp::new(cfg, token);
     let mut ctx = install::installed_context(cfg, installed);
