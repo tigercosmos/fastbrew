@@ -14,7 +14,10 @@ pub mod artifacts;
 pub mod config;
 pub mod download;
 pub mod install;
+pub mod macos;
 pub mod metadata;
+pub mod perms;
+pub mod processes;
 pub mod quarantine;
 pub mod steps;
 pub mod uninstall;
@@ -212,6 +215,55 @@ pub fn installed_cask(cfg: &Config, token: &str) -> Option<InstalledCask> {
     discover(&path)
 }
 
+/// `Caskroom.expected_caskroom_group`: `admin` for an administrator who may
+/// use `sudo`, the primary group otherwise.
+pub fn expected_group() -> String {
+    let gid_of = |name: &str| nix::unistd::Group::from_name(name).ok().flatten();
+    if !perms::env_flag("HOMEBREW_NO_SUDO")
+        && gid_of("admin").is_some_and(|g| perms::group_ids().contains(&g.gid.as_raw()))
+    {
+        return "admin".to_string();
+    }
+    let gid = nix::unistd::getegid();
+    nix::unistd::Group::from_gid(gid)
+        .ok()
+        .flatten()
+        .map(|g| g.name)
+        .unwrap_or_else(|| gid.to_string())
+}
+
+/// `Caskroom.ensure_caskroom_exists`.
+pub fn ensure_caskroom(cfg: &Config) -> crate::error::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let path = cfg.caskroom();
+    if path.exists() {
+        return Ok(());
+    }
+    perms::mkpath(&path)?;
+    let group = expected_group();
+    let personal = group == "staff" || group.bytes().all(|b| b.is_ascii_digit());
+    let tool = |program: &str, change: &str| {
+        // `SystemCommand.run`: not being able to change these is no reason to
+        // stop.
+        let _ = perms::Tool::new(program)
+            .args([change])
+            .args([&path])
+            .sudo(perms::Sudo::IfNeeded)
+            .output();
+    };
+    tool("/bin/chmod", if personal { "go-w" } else { "g+rwx" });
+    tool("/usr/sbin/chown", &perms::current_user());
+    let wanted = nix::unistd::Group::from_name(&group)
+        .ok()
+        .flatten()
+        .map(|g| g.gid.as_raw())
+        .or_else(|| group.parse().ok());
+    if std::fs::metadata(&path).map(|m| m.gid()).ok() != wanted {
+        tool("/usr/bin/chgrp", &group);
+    }
+    Ok(())
+}
+
 // ------------------------------------------------------------- pinning
 
 /// `Cask#pin_path`: `$PREFIX/var/homebrew/pinned_casks/<token>`.
@@ -261,6 +313,8 @@ pub fn unpin(cfg: &Config, token: &str) -> crate::error::Result<()> {
     if path.is_symlink() || path.exists() {
         std::fs::remove_file(&path)?;
     }
+    // `rmdir_if_possible`.
+    let _ = std::fs::remove_dir(cfg.pinned_casks());
     Ok(())
 }
 
