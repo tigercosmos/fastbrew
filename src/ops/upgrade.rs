@@ -101,10 +101,10 @@ pub fn upgrade_formulae(
             .chain(&pinned)
             .filter_map(|f| {
                 let status = f.entry.deprecate_disable()?;
-                let kind = if status.deprecated {
-                    "deprecated"
-                } else {
+                let kind = if status.disabled {
                     "disabled"
+                } else {
+                    "deprecated"
                 };
                 Some(format!("{} ({kind})", f.name))
             })

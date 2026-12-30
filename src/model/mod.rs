@@ -8,10 +8,12 @@
 pub mod cask;
 pub mod formula;
 pub mod receipt;
+pub mod requirement;
 
 pub use cask::{CaskEntry, CaskName};
 pub use formula::{Dependency, DependencyTag, FormulaEntry, KegOnly, UsesFromMacos};
 pub use receipt::{CaskReceipt, FormulaReceipt, RuntimeDependency};
+pub use requirement::Requirement;
 
 /// Strip a Ruby symbol's leading colon: `":build"` -> `"build"`.
 pub fn sym(s: &str) -> &str {

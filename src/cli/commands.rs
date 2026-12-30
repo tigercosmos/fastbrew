@@ -10,7 +10,7 @@ use clap::{Args, Parser, Subcommand};
 
 use crate::error::{Error, Result};
 
-use super::{Ctx, doctor, misc, mutate, query, services, taps};
+use super::{Ctx, doctor, info, misc, mutate, query, services, taps};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -435,7 +435,7 @@ pub fn dispatch(ctx: &Ctx, argv: &[OsString]) -> Result<()> {
     };
 
     match &cli.command {
-        Cmd::Info(a) => query::info(ctx, a),
+        Cmd::Info(a) => info::info(ctx, a),
         Cmd::Search(a) => query::search(ctx, a),
         Cmd::Desc(a) => query::desc(ctx, a),
         Cmd::Home(a) => query::home(ctx, a),

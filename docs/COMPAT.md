@@ -94,7 +94,8 @@ bottle_manifest_checksum (every entry with a bottle_checksum, since Homebrew 7; 
 bottle_cellar 3804: ":any" (2788) or "/opt/homebrew/Cellar" (1016). ABSENT MEANS ":any_skip_relocation" (4794).
 bottle_tag 1137: ":all" or an older tag like ":arm64_sequoia" when the bottle for this platform is served under another tag.
 bottle_rebuild 1669 (integer > 0), revision 1190 (integer > 0), version_scheme 126,
-stable_dependencies 7337: [ "name" | {"name": ":build"} | {"name": ":test"} | {"name": [":build", ":test"]} | {"name": ":optional"|":recommended"} ],
+stable_dependencies 7337: [ "name" | {"name": ":build"} | {"name": ":test"} | {"name": [":build", ":test"]} | {"name": ":optional"|":recommended"} | requirement ],
+  # requirement: a symbol in place of the name. ":linux" | ":macos" | ":xcode" | {":macos": [":ventura"]} | {":maximum_macos": [":sequoia", ":build"]} | {":arch": [":arm64"]} | {":xcode": ["15.0", ":build"]} (version first, then tags). Never a formula name: Homebrew refuses to install when a runtime one is not satisfied.
 head_dependencies 7402 (same shape),
 stable_uses_from_macos 1811: [ ["name"] | ["name", {":since": ":sequoia"}] | [{"name": ":build"}] | [{"name": ":build"}, {":since": ..}] ],
 head_uses_from_macos 1819,
@@ -369,7 +370,7 @@ does not matter.
 - DIFFERENCE: fastbrew does not clean what only the Ruby `brew` creates: portable Ruby, `bootsnap`, and entries of the `linkage` database.
 - `unlink` removes every symlink in the prefix that resolves into the keg and prunes empty directories, then removes the linked record. Info files are unregistered with `install-info --delete`.
 
-Keg-only reasons text: `:versioned_formula` -> "this is an alternate version of another formula"; `:provided_by_macos` -> "macOS already provides this software and installing another version in\nparallel can cause all kinds of trouble"; `:shadowed_by_macos` -> "macOS provides similar software and installing this software in\nparallel can cause all kinds of trouble"; a string is used verbatim. Caveat text: `<name> is keg-only, which means it was not symlinked into <prefix>,\nbecause <reason>.` followed by PATH / LDFLAGS / CPPFLAGS / PKG_CONFIG_PATH hints when `bin`, `lib`, `include`, `lib/pkgconfig` exist.
+Keg-only text (Homebrew 7): `<name> is keg-only because <reason>.` / `It is not symlinked into <prefix> by default.`, then `To put <name> first in your PATH, run:`, `If compilers cannot find <name>, set:` and ``If `pkgconf` cannot find <name>, set:`` hints for whichever of `bin`, `sbin`, `lib`, `include`, `lib/pkgconfig` and `share/pkgconfig` the current version's keg has. The values are quoted for the user's `$SHELL` (`Utils::Shell`). A linked keg-only formula gets no such text.
 
 ## 6. Casks
 
@@ -549,60 +550,78 @@ that is still installed under its old name go to the Ruby `brew`.
 
 ## 9. Output formats
 
-KNOWN DIVERGENCE (verified 2026-09-14 against the reference Ruby with
-`scripts/compat-check.sh hello jq ripgrep bfs`): everything the two tools
+Verified against Homebrew 7.0.24 with `scripts/compat-check.sh`: everything the two tools
 put on disk matches byte for byte — the symlink sets under `bin`, `lib`,
 `share`, `opt` and `var/homebrew/linked`, and every `INSTALL_RECEIPT.json`
 once `time`, `homebrew_version`, `source.path`, `built_on`,
 `source_modified_time`, `compiler` and the order of `runtime_dependencies`
 are normalized — and so does the stdout of `list --versions`, `leaves`,
-`deps --tree` and `uses --installed`. Only `info` differs, because the
-reference Ruby has since redesigned it: it prints `Installed (on request)`
-instead of `Installed`, moves the keg line into an `==> Installed Versions`
-section with a `[Linked]` marker and no `Poured from bottle` line, counts
-the dependencies (`Required (1): oniguruma`) and adds a
-`Recursive Runtime (N)` line, hides build dependencies when every installed
-keg was poured from a bottle, and lists `Aliases:`/`Old Names:` after the
-homepage. fastbrew keeps the layout below, which is the one
-`HOMEBREW_COMPAT_VERSION` (6.0.22) produced.
+`deps --tree` and `uses --installed`.
+`info` agrees too, on every formula and cask compared, but for the
+DIFFERENCEs below.
 
-`info <formula>` (not installed):
+`info <formula>` (Homebrew 7; `[...]` marks what is not always there):
 
 ```
-==> hello: stable 2.12.3 (bottled)
+==> hello: stable 2.12.3 (bottled)[, HEAD] (Formula)[ [keg-only]]
 Program providing model for GNU coding standards and practices
 https://www.gnu.org/software/hello/
-Not installed
+[Aliases: a, b]
+[Old Names: c]
+[Deprecated because it is not maintained upstream. It will be disabled on 2027-05-14.]
+[Conflicts with:
+  other (because both install `x` binaries)]
+Not installed | Installed (on request) | Installed (as dependency)
+[Tap: user/repo]
 From: https://github.com/Homebrew/homebrew-core/blob/HEAD/Formula/h/hello.rb
 License: GPL-3.0-or-later
+[==> Installed Versions
+hello 2.12.2 → 2.12.3 (8 files, 186KB) [Linked]]
 ==> Dependencies
-Build: pkgconf ✘
-Required: foo ✔, bar ✘
-==> Caveats
-...
+Required (2): foo, bar
+Recursive Runtime (2): 1 installed ✔, 1 not installed
+[==> Requirements
+Required: macOS >= 13]
+[==> Options
+--HEAD
+	Install HEAD version]
+[==> Caveats
+...]
 ```
 
-Installed: `==> jq: stable 1.8.2 (bottled)`, then desc, homepage, `Installed`,
-`/opt/homebrew/Cellar/jq/1.8.2 (20 files, 1.2MB) *` (asterisk when linked),
-`  Poured from bottle using the formulae.brew.sh API on 2026-05-06 at 10:36:12`,
-`From: ...`, `License: ...`, `==> Dependencies`, `==> Options` when any,
-`==> Caveats`, `==> Analytics` (skip unless requested). Outdated formulae show
-`stable 1.8.1 → 1.8.2` in the title. `==> Installed Versions` header only with
-`--verbose`. Deprecated/disabled lines follow the homepage.
+`Build (N):` appears only when the formula would be, or was, built from
+source. An outdated formula's title is `==> jq: 1.8.1 → stable 1.8.2 (bottled)`.
+`--verbose` adds the bottle's download and installed size (from the manifest),
+each keg's path and `Poured from bottle using ... on <date> at <time>` line,
+and `==> Binaries`. `--quiet`, and `--installed` without `--verbose`, print the
+short summary. Sizes round half up to one decimal (`27MB`, `21.1MB`).
+
+`info <cask>` has the same shape: `==> <token> (<name>): <version> (auto updates) (Cask)`,
+then `==> Requirements`, `==> Languages`, and the artifacts grouped under
+`==> Apps`, `==> Fonts`, `==> Manpages`, `==> Plugins` and `==> Artifacts`;
+only the last two name the kind (`X.pkg (Pkg)`). Binaries and command wrappers
+are listed by `--verbose` alone.
+
+DIFFERENCES in `info`: there is no `==> Analytics` section (it needs the
+network) and no `Missing libraries:` line (fastbrew has no linkage checker);
+whether a service runs is read from its plist file, not from `launchctl`;
+artifacts of one kind keep the cask's order, where Homebrew's unstable sort
+swaps a few; `--verbose` does not print `Verifying checksum` for a cached
+manifest. A formula's `Xcode` requirement is its own: Homebrew can repeat the
+version of an earlier formula's when several are named.
+
+DIFFERENCE: a poured keg's `sbom.spdx.json` is the one the bottle ships.
+Homebrew merges the manifest's `sh.brew.sbom.supplement` into it.
 
 `deprecate!` and `disable!` are resolved against today's date, exactly as
-`formula.rb` does. `disable!` with a date that has not arrived only sets
-`deprecated?`; a date that has arrived sets `disabled?` as well, but
-`DeprecateDisable.type` reports `:deprecated` first, so a formula that also
-carries a `deprecate!` stanza keeps the word "deprecated" and, crucially,
-`FormulaInstaller#prelude_fetch` only refuses `:disabled` ones: a deprecated
-formula installs with a warning even after its disable date. The date
-sentence is `It was disabled on <date>.` when the date is in the past and
-`It will be disabled on <date>.` otherwise, regardless of the word, and the
-date is `disable!`'s when there is one, otherwise `deprecate!`'s plus twelve
-months (`REMOVE_DISABLED_TIME_WINDOW`). The reason comes from `deprecate!`
-whenever the formula is deprecated, the replacement from `disable!` whenever
-it is disabled. The title's `stable <version>` is the spec's version, never
+`deprecate_disable.rb` does. A `disable!` whose date has arrived makes the
+formula disabled, which wins over any deprecation: installing is refused unless
+`--force` is given. Before that date it only deprecates, and only when there is
+no `deprecate!` stanza; a `deprecate!` with a future date does nothing yet. A
+deprecated formula installs with a warning. The sentence after the reason is
+`It was disabled on <date>.`, `It will be disabled on <date>.`, or, when only
+`deprecate!` gives a date, `The estimated disable date is <date>.` (twelve
+months later, left out once that has passed). The title's `stable <version>` is the spec's version, never
 the `PkgVersion`: `libssh2` with revision 4 reads `stable 1.11.1`, while the
 installed side of an upgrade arrow is the keg's `PkgVersion` (`1.11.1_4`). The formula path
 in `From:` is `Formula/<first letter>/<name>.rb` (`Formula/lib/` for names
@@ -614,8 +633,8 @@ configured remote* plus the file's path inside the tap: a remote matching
 `(https?://|git(@|://))github.com[:/](.+)/(.+?)(\.git)?` becomes
 `https://github.com/<user>/<repo>/blob/HEAD/<path>`, anything else is
 `<remote>/<path>`. A tap formula therefore links into its own repository, and
-its title is the full name (`==> user/repo/name: stable 1.2.3 (bottled)`)
-followed by a `Tap: user/repo` line after `From:`. `deps --tree` labels each
+its title is the full name (`==> user/repo/name: stable 1.2.3 (bottled) (Formula)`)
+and a `Tap: user/repo` line comes before `From:`. `deps --tree` labels each
 root with its full name. A bare name carried by more than one installed tap
 is `TapFormulaAmbiguityError`:
 
@@ -637,8 +656,8 @@ flag.`` (`NamedArgs#package_conflicts_message`), suppressed by `-q`.
 `Would link:`/`Would remove:` followed by the paths. An already linked keg is
 `Warning: Already linked: <keg path>` plus `To relink, run:\n  brew unlink
 <name> && brew link [--force ]<name>`. A keg-only formula that macOS provides
-is refused with `Warning: Refusing to link macOS provided/shadowed software:
-<name>` and the PATH hint; otherwise ``Warning: <name> is keg-only and must be
+is refused with `Warning: Did not link <name> because it would override
+software provided by macOS.` and the keg-only hints; otherwise ``Warning: <name> is keg-only and must be
 linked with `--force`.`` A missing keg is `Error: No such keg: <cellar>/<name>`.
 `pin` on a formula that is not installed is `Error: <name> not installed` and
 exits 1 (`ofail`); `unpin` prints the same text with `onoe`, which leaves the

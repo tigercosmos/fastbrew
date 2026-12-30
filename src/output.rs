@@ -93,6 +93,15 @@ pub fn red(s: &str) -> String {
     paint(s, &[RED])
 }
 
+pub fn yellow(s: &str) -> String {
+    paint(s, &[YELLOW])
+}
+
+/// `oh1_title`: like [`format_ohai`], with a green arrow.
+pub fn format_oh1(title: &str) -> String {
+    format!("{} {}", paint("==>", &[BOLD, GREEN]), bold(title))
+}
+
 /// `==> title`: arrows bold blue, title bold (`Formatter.headline`).
 pub fn format_ohai(title: &str) -> String {
     format!("{} {}", paint("==>", &[BOLD, BLUE]), bold(title))
@@ -233,15 +242,18 @@ pub fn columns(items: &[String], width: usize) -> String {
     out
 }
 
+/// `Formatter.columns`: columns on a TTY, one item per line otherwise.
+pub fn columns_text(items: &[String]) -> String {
+    if stdout_is_tty() {
+        columns(items, terminal_width())
+    } else {
+        items.iter().map(|item| format!("{item}\n")).collect()
+    }
+}
+
 /// Print items in columns on a TTY, one per line otherwise.
 pub fn print_columns(items: &[String]) {
-    if stdout_is_tty() {
-        print!("{}", columns(items, terminal_width()));
-    } else {
-        for i in items {
-            println!("{i}");
-        }
-    }
+    print!("{}", columns_text(items));
 }
 
 /// `pretty_duration`: `2 seconds`, `1 minute 3 seconds`, `1 hour 2 minutes`.

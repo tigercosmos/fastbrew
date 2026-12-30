@@ -481,7 +481,7 @@ impl ServiceDef {
             .filter(|(k, _)| k != "PATH")
             .map(|(k, v)| format!("{k}=\"{v}\""))
             .collect();
-        parts.extend(self.command(cfg).iter().map(|a| sh_quote(a)));
+        parts.extend(self.command(cfg).iter().map(|a| crate::shell::sh_quote(a)));
         parts.join(" ")
     }
 
@@ -840,17 +840,6 @@ pub fn systemd_quote(s: &str) -> String {
     out
 }
 
-/// `Utils::Shell.sh_quote`: leave safe words alone, single-quote the rest.
-fn sh_quote(s: &str) -> String {
-    if !s.is_empty()
-        && s.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"_-.,:/@\n+=".contains(&b))
-    {
-        return s.to_string();
-    }
-    format!("'{}'", s.replace('\'', r"'\''"))
-}
-
 // ---------------------------------------------------------------------------
 // public API
 // ---------------------------------------------------------------------------
@@ -1104,8 +1093,6 @@ mod tests {
         assert_eq!(expand_path(&cfg, "~/x"), "/Users/fastbrew/x");
         assert_eq!(expand_path(&cfg, "/a/b/../c//d/"), "/a/c/d");
         assert_eq!(systemd_quote("a\"b\\c"), "\"a\\\"b\\\\c\"");
-        assert_eq!(sh_quote("daemon off;"), "'daemon off;'");
-        assert_eq!(sh_quote("/opt/x"), "/opt/x");
     }
 
     /// `--sudo-service-user` has to reach the plist that is installed, or the

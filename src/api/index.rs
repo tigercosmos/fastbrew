@@ -31,7 +31,7 @@ use crate::platform::BottleTag;
 
 const MAGIC: &[u8; 8] = b"FBIDX\0\0\0";
 /// Bump whenever the on-disk layout or the stored fields change.
-const FORMAT_VERSION: u32 = 3;
+const FORMAT_VERSION: u32 = 4;
 const HEADER_LEN: usize = 48;
 const SECTION_NAME_LEN: usize = 16;
 const SECTION_RECORD_LEN: usize = SECTION_NAME_LEN + 16;
@@ -1169,7 +1169,7 @@ mod tests {
                     "stable_version": "1.8.2",
                     "bottle_rebuild": 1,
                     "bottle_checksum": "def",
-                    "stable_dependencies": ["oniguruma", {"pkgconf": ":build"}],
+                    "stable_dependencies": ["oniguruma", {"pkgconf": ":build"}, ":macos", {":xcode": ["15.0", ":build"]}],
                     "stable_uses_from_macos": [["bzip2"], ["expat", {":since": ":sequoia"}]],
                     "executables": ["jq"],
                     "oldnames": ["jaq-old"]

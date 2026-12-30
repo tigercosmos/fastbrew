@@ -20,6 +20,7 @@ pub mod platform;
 pub mod resolve;
 pub mod rubylite;
 pub mod services;
+pub mod shell;
 pub mod tap;
 pub mod update;
 pub mod version;

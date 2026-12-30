@@ -303,7 +303,6 @@ impl Config {
         s.replace("$HOMEBREW_PREFIX", &self.prefix.to_string_lossy())
             .replace("$HOMEBREW_CELLAR", &self.cellar.to_string_lossy())
             .replace("/$HOME", &self.home.to_string_lossy())
-            .replace("$HOME", &self.home.to_string_lossy())
     }
 }
 

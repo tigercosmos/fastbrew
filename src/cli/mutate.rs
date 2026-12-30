@@ -10,6 +10,7 @@ use clap::Args;
 use crate::cask::install::CaskInstallOptions;
 use crate::error::{Error, Result};
 use crate::keg::installed;
+use crate::ops::caveats;
 use crate::ops::cleanup::CleanupOptions;
 use crate::ops::install::InstallOptions;
 use crate::ops::uninstall::UninstallOptions;
@@ -556,10 +557,19 @@ pub struct LinkArgs {
 /// The keg `link`/`unlink`/`postinstall` operate on: the latest installed
 /// version (`NamedArgs#resolve_latest_keg`), or `NoSuchKegError`.
 fn latest_keg(ctx: &Ctx, name: &str) -> Result<crate::keg::Keg> {
-    crate::keg::latest_keg(&ctx.cfg, name).ok_or_else(|| {
-        // `NoSuchKegError#to_s`.
-        Error::user(format!("No such keg: {}", ctx.cfg.rack(name).display()))
-    })
+    crate::keg::latest_keg(&ctx.cfg, name).ok_or_else(|| no_such_keg(ctx, name))
+}
+
+/// `NoSuchKegError`, or the unknown name's own error when nothing by that name
+/// exists at all.
+pub(super) fn no_such_keg(ctx: &Ctx, name: &str) -> Error {
+    let known = ctx
+        .index()
+        .and_then(|index| resolve::resolve_formula(&ctx.cfg, index, name));
+    match known {
+        Err(error @ Error::Unavailable { .. }) => error,
+        _ => Error::user(format!("No such keg: {}", ctx.cfg.rack(name).display())),
+    }
 }
 
 pub fn link(ctx: &Ctx, args: &LinkArgs, link_it: bool) -> Result<()> {
@@ -590,9 +600,7 @@ pub fn link(ctx: &Ctx, args: &LinkArgs, link_it: bool) -> Result<()> {
         let keg = if link_it {
             latest_keg(ctx, &short)?
         } else {
-            crate::keg::default_keg(&ctx.cfg, &short).ok_or_else(|| {
-                Error::user(format!("No such keg: {}", ctx.cfg.rack(&short).display()))
-            })?
+            crate::keg::default_keg(&ctx.cfg, &short).ok_or_else(|| no_such_keg(ctx, &short))?
         };
         // Linking and unlinking rewrite the prefix records of this rack, so
         // they take the same lock every other destructive operation does. A
@@ -647,6 +655,11 @@ pub fn link(ctx: &Ctx, args: &LinkArgs, link_it: bool) -> Result<()> {
                 .map(|f| f.link_overwrite_paths.clone())
                 .unwrap_or_default();
             crate::keg::link::link(&ctx.cfg, &keg, &globs, opts)?;
+            if formula.as_ref().is_some_and(|f| f.is_keg_only())
+                && !is_versioned_keg_only(formula.as_ref())
+            {
+                print!("{}", keg_only_path_message(ctx, &keg));
+            }
             continue;
         }
 
@@ -657,14 +670,14 @@ pub fn link(ctx: &Ctx, args: &LinkArgs, link_it: bool) -> Result<()> {
                     | Some(crate::model::KegOnly::ShadowedByMacos)
             );
             if by_macos && ctx.cfg.is_default_prefix() {
-                let hint = keg_only_path_message(ctx, &keg);
+                let current = crate::keg::Keg::new(&ctx.cfg, &f.name, &f.pkg_version());
+                let hints = caveats::keg_only_text(&ctx.cfg, f, &current, false, true)
+                    .map(|text| text.trim().to_string())
+                    .filter(|text| !text.is_empty())
+                    .map(|text| format!("\n{text}"))
+                    .unwrap_or_default();
                 output::opoo(&format!(
-                    "Refusing to link macOS provided/shadowed software: {short}{}",
-                    if hint.is_empty() {
-                        String::new()
-                    } else {
-                        format!("\n{}", hint.trim())
-                    }
+                    "Did not link {short} because it would override software provided by macOS.{hints}"
                 ));
                 continue;
             }
@@ -717,43 +730,21 @@ fn keg_only_path_message(ctx: &Ctx, keg: &crate::keg::Keg) -> String {
         return String::new();
     }
     let opt = ctx.cfg.opt_record(&keg.name);
-    let mut out =
-        "\nIf you need to have this software first in your PATH instead consider running:\n"
-            .to_string();
+    let shell = crate::shell::Shell::preferred();
+    let mut out = format!("\nTo put {} first in your PATH, run:\n", keg.name);
     if bin {
         out.push_str(&format!(
             "  {}\n",
-            prepend_path_in_profile(&opt.join("bin").to_string_lossy())
+            shell.prepend_path_in_profile(&opt.join("bin"))
         ));
     }
     if sbin {
         out.push_str(&format!(
             "  {}\n",
-            prepend_path_in_profile(&opt.join("sbin").to_string_lossy())
+            shell.prepend_path_in_profile(&opt.join("sbin"))
         ));
     }
     out
-}
-
-/// `Utils::Shell.prepend_path_in_profile` for the user's `$SHELL`.
-fn prepend_path_in_profile(path: &str) -> String {
-    let shell = std::env::var("SHELL")
-        .ok()
-        .and_then(|s| s.rsplit('/').next().map(str::to_string))
-        .unwrap_or_else(|| "sh".to_string());
-    let profile = match shell.as_str() {
-        "zsh" => "~/.zshrc",
-        "csh" => "~/.cshrc",
-        "tcsh" => "~/.tcshrc",
-        "fish" => "~/.config/fish/config.fish",
-        "ksh" | "mksh" => "~/.kshrc",
-        _ => "~/.profile",
-    };
-    match shell.as_str() {
-        "fish" => format!("fish_add_path {path}"),
-        "csh" | "tcsh" => format!("echo 'setenv PATH {path}:$PATH' >> {profile}"),
-        _ => format!("echo 'export PATH=\"{path}:$PATH\"' >> {profile}"),
-    }
 }
 
 #[derive(Args, Debug)]

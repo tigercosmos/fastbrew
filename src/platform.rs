@@ -252,6 +252,21 @@ impl Host {
     }
 }
 
+/// `MacOS::Xcode.version`: the selected Xcode's version, `None` when only the
+/// Command Line Tools are there. Read from its bundle, without `xcodebuild`.
+pub fn xcode_version() -> Option<String> {
+    let selected = std::fs::read_link("/var/db/xcode_select_link").ok();
+    let bundle = selected
+        .as_deref()
+        .and_then(|dir| dir.to_str()?.strip_suffix("/Contents/Developer"))
+        .unwrap_or("/Applications/Xcode.app");
+    let info = plist::Value::from_file(format!("{bundle}/Contents/version.plist")).ok()?;
+    info.as_dictionary()?
+        .get("CFBundleShortVersionString")?
+        .as_string()
+        .map(str::to_string)
+}
+
 fn detect_macos_version() -> Option<MacOsVersion> {
     if let Ok(v) = std::env::var("FASTBREW_MACOS_VERSION") {
         return MacOsVersion::parse(&v);
