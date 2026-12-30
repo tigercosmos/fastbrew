@@ -1284,7 +1284,7 @@ fn a_latest_cask_revalidates_its_download_against_the_server() {
     let after_install = server.requests().len();
 
     // The container has not changed, but the check still has to ask.
-    let report = env.combined(&["upgrade", "--cask", token]);
+    let report = env.combined(&["upgrade", "--cask", "--dry-run", token]);
     assert!(
         report.contains(&format!(
             "Not upgrading {token}, the downloaded artifact has not changed"
@@ -2793,8 +2793,9 @@ fn the_cask_lifecycle_from_install_to_uninstall() {
     let again = env.combined(&["upgrade"]);
     assert_eq!(again, "", "nothing left to upgrade:\n{again}");
 
-    // Naming it reports why it is being skipped.
-    let named = env.combined(&["upgrade", "--cask", token]);
+    // Naming it does nothing either; a dry run says why.
+    assert_eq!(env.combined(&["upgrade", "--cask", token]), "");
+    let named = env.combined(&["upgrade", "--cask", "--dry-run", token]);
     assert!(
         named.contains(&format!(
             "Not upgrading {token}, the latest version is already installed"
@@ -2936,7 +2937,7 @@ fn latest_casks_need_greedy_latest_and_a_changed_download() {
         );
     }
     // Naming it reports Homebrew's `:latest` wording.
-    let named = env.combined(&["upgrade", "--cask", token]);
+    let named = env.combined(&["upgrade", "--cask", "--dry-run", token]);
     assert!(
         named.contains(&format!(
             "Not upgrading {token}, the downloaded artifact has not changed"

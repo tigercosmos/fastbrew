@@ -302,6 +302,12 @@ pub fn upgrade_casks(
             .collect()
     };
 
+    // `UpgradeCmd#prefetch_outdated_casks!` selects quietly; only a dry run says
+    // why a named cask stays.
+    let selection = CaskInstallOptions {
+        quiet: opts.quiet || !opts.dry_run,
+        ..opts.clone()
+    };
     let mut upgrades: Vec<(CaskEntry, InstalledCask)> = Vec::new();
     for cask in targets {
         let Some(installed) = super::installed_cask(cfg, &cask.token) else {
@@ -313,7 +319,15 @@ pub fn upgrade_casks(
                 cask.token
             )));
         };
-        if wants_upgrade(cfg, Some(index), &cask, &installed, greedy, named, opts) {
+        if wants_upgrade(
+            cfg,
+            Some(index),
+            &cask,
+            &installed,
+            greedy,
+            named,
+            &selection,
+        ) {
             upgrades.push((cask, installed));
         }
     }
@@ -387,6 +401,7 @@ pub fn upgrade_casks(
             output::ofail(&format!("{}: {error}", cask.full_token()));
         }
     }
+    install::display_caveats();
     Ok(())
 }
 

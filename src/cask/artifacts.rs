@@ -391,8 +391,55 @@ pub fn specs_to_json(specs: &[ArtifactSpec]) -> Vec<Value> {
 }
 
 fn stanza_json(spec: &ArtifactSpec) -> Map<String, Value> {
-    let args: Vec<Value> = spec.args.iter().filter(|v| !is_blank(v)).cloned().collect();
+    let mut args: Vec<Value> = spec
+        .args
+        .iter()
+        .filter(|v| !is_blank(v))
+        .map(|arg| match (spec.kind.as_str(), arg) {
+            ("generate_completions_from_executable", Value::Object(options)) => {
+                completion_options_json(options)
+            }
+            ("uninstall" | "zap", Value::Object(directives)) => Value::Object(
+                directives
+                    .iter()
+                    .map(|(key, value)| match key.as_str() {
+                        "on_upgrade" => (key.clone(), without_symbols(value)),
+                        _ => (key.clone(), value.clone()),
+                    })
+                    .collect(),
+            ),
+            _ => arg.clone(),
+        })
+        .collect();
+    if spec.kind == "generate_completions_from_executable" && !args.iter().any(Value::is_object) {
+        args.push(completion_options_json(&Map::new()));
+    }
     Map::from_iter([(spec.kind.clone(), Value::Array(args))])
+}
+
+/// A Ruby symbol, or a list of them, as `JSON.generate` writes it.
+fn without_symbols(value: &Value) -> Value {
+    match value {
+        Value::String(s) => Value::String(sym(s).to_string()),
+        Value::Array(items) => items.iter().map(without_symbols).collect(),
+        other => other.clone(),
+    }
+}
+
+/// `Artifact::GeneratedCompletion#to_args` keeps every option, given or not,
+/// with the shells it resolved.
+fn completion_options_json(options: &Map<String, Value>) -> Value {
+    let given = |key: &str| options.get(key).map_or(Value::Null, without_symbols);
+    let format = given("shell_parameter_format");
+    let shells = match given("shells") {
+        Value::Null => default_completion_shells(format.as_str()).into(),
+        shells => shells,
+    };
+    serde_json::json!({
+        "base_name": given("base_name"),
+        "shell_parameter_format": format,
+        "shells": shells,
+    })
 }
 
 /// One entry of `Cask#artifacts_list`, with the resolved target that list
@@ -2060,6 +2107,51 @@ mod tests {
         )];
         let dirs = CaskDirs::resolve(&cfg, &[]);
         (tmp, cfg, dirs)
+    }
+
+    /// Symbols are plain strings in a receipt, and generated completions
+    /// record every option.
+    #[test]
+    fn receipt_arguments_match_homebrew() {
+        let spec = |kind: &str, args: Value| ArtifactSpec {
+            kind: kind.into(),
+            args: args.as_array().unwrap().clone(),
+        };
+        let json = specs_to_json(&[
+            spec(
+                "generate_completions_from_executable",
+                serde_json::json!(["op", "completion", {"shells": [":bash", ":zsh"]}]),
+            ),
+            spec(
+                "generate_completions_from_executable",
+                serde_json::json!(["x", {"shell_parameter_format": ":cobra"}]),
+            ),
+            spec(
+                "generate_completions_from_executable",
+                serde_json::json!(["y"]),
+            ),
+            spec(
+                "uninstall",
+                serde_json::json!([{"quit": "a.b", "on_upgrade": [":quit"]}]),
+            ),
+        ]);
+        assert_eq!(
+            Value::Array(json),
+            serde_json::json!([
+                {"generate_completions_from_executable": ["op", "completion", {
+                    "base_name": null, "shell_parameter_format": null, "shells": ["bash", "zsh"]
+                }]},
+                {"generate_completions_from_executable": ["x", {
+                    "base_name": null, "shell_parameter_format": "cobra",
+                    "shells": ["bash", "zsh", "fish", "pwsh"]
+                }]},
+                {"generate_completions_from_executable": ["y", {
+                    "base_name": null, "shell_parameter_format": null,
+                    "shells": ["bash", "zsh", "fish"]
+                }]},
+                {"uninstall": [{"quit": "a.b", "on_upgrade": ["quit"]}]}
+            ])
+        );
     }
 
     fn ghostty() -> CaskEntry {

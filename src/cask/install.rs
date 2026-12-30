@@ -98,7 +98,27 @@ pub fn install_casks(
             output::ofail(&format!("{}: {error}", cask.full_token()));
         }
     }
+    display_caveats();
     Ok(())
+}
+
+/// `Homebrew.messages`: the caveats of the casks this run has installed.
+fn recorded_caveats() -> std::sync::MutexGuard<'static, Vec<(String, String)>> {
+    static CAVEATS: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
+    CAVEATS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// `Messages#display_caveats`: one heading at the end of the run, then the
+/// caveats of each cask under its name.
+pub(super) fn display_caveats() {
+    let caveats = std::mem::take(&mut *recorded_caveats());
+    if caveats.is_empty() {
+        return;
+    }
+    super::oh1("Caveats");
+    for (token, text) in caveats {
+        output::ohai_with(&token, text.trim_end_matches('\n'));
+    }
 }
 
 /// `Install.print_dry_run_casks(casks, include_installed: false)`: what
@@ -347,9 +367,8 @@ impl Job<'_> {
             },
         )?;
 
-        if let Some(caveats) = caveats(cfg, dirs, cask) {
-            output::ohai("Caveats");
-            println!("{caveats}");
+        if let Some(text) = caveats(cfg, dirs, cask).filter(|t| !t.is_empty()) {
+            recorded_caveats().push((cask.token.clone(), text));
         }
         Ok(())
     }
