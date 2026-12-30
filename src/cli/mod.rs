@@ -96,8 +96,7 @@ impl Ctx {
     /// `exec` the Ruby `brew` with this invocation's arguments.
     pub fn delegate(&self, reason: &str) -> Result<()> {
         let args: Vec<OsString> = self.argv.iter().skip(1).cloned().collect();
-        crate::delegate::exec_brew(&self.cfg, &args, reason, self.quiet)?;
-        Ok(())
+        match crate::delegate::exec_brew(&self.cfg, &args, reason, self.quiet)? {}
     }
 }
 
