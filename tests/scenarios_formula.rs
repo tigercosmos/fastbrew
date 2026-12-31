@@ -210,12 +210,11 @@ fn a_fresh_machine_installs_and_answers_every_query() {
     // relocatable, so they pour into a sandbox prefix of any length.
     ok(&sb, &["install", "hello"]);
     let jq_out = ok(&sb, &["install", "jq"]);
+    let oniguruma = api_pkg_version("oniguruma");
     assert!(
-        jq_out.contains("==> Installing dependencies for jq: oniguruma"),
-        "{jq_out}"
-    );
-    assert!(
-        jq_out.contains("==> Installing jq dependency: oniguruma"),
+        jq_out.contains(&format!(
+            "==> Installing jq dependency: oniguruma ({oniguruma})\n"
+        )),
         "{jq_out}"
     );
     assert!(jq_out.contains("\n==> Installing jq\n"), "{jq_out}");
@@ -512,6 +511,44 @@ fn the_upgrade_lifecycle_from_outdated_to_pinned_and_back() {
     // printing anything.
     let quiet = ok(&sb, &["upgrade"]);
     assert_eq!(quiet, "", "a no-op upgrade says nothing: {quiet:?}");
+    assert_eq!(ok(&sb, &["outdated"]), "");
+}
+
+/// A dependency that `upgrade` takes along is not poured again when its own
+/// turn comes, and still counts as upgraded.
+#[test]
+fn an_outdated_dependency_is_upgraded_once() {
+    let sb = sandbox_or_skip!();
+    network_or_skip!();
+
+    ok(&sb, &["install", "jq"]);
+    let mut lines = Vec::new();
+    for name in ["jq", "oniguruma"] {
+        let current = api_pkg_version(name);
+        let old = older_version(&current);
+        fake_older_keg(&sb, name, &current, &old);
+        lines.push((name, old, current));
+    }
+    let (_, old, current) = &lines[1];
+
+    let plan = ok(&sb, &["upgrade", "--dry-run", "jq"]);
+    assert!(
+        plan.contains(&format!(
+            "==> Would upgrade 1 dependency:\noniguruma {old} -> {current}\n"
+        )),
+        "{plan}"
+    );
+    let out = ok(&sb, &["upgrade"]);
+    assert_eq!(out.matches("Pouring oniguruma").count(), 1, "{out}");
+    assert!(
+        out.contains(&format!(
+            "==> Upgrading jq dependency: oniguruma ({old} -> {current})\n"
+        )),
+        "{out}"
+    );
+    let done = out.split("==> Upgraded 2 outdated packages\n").nth(1);
+    let done = done.unwrap_or_else(|| panic!("{out}"));
+    assert!(done.contains("jq ") && done.contains("oniguruma "), "{out}");
     assert_eq!(ok(&sb, &["outdated"]), "");
 }
 

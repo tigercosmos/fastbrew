@@ -182,14 +182,17 @@ pub fn install_formulae_with(
         }
 
         if !item.requested && !opts.quiet && headed.insert(item.root.clone()) {
+            // A single dependency only gets its own line.
             let dep_names = plan.dependencies_of(&item.root);
-            output::ohai(&format!(
-                "Installing dependencies for {}: {}",
-                item.root,
-                resolve::to_sentence(&dep_names, "and")
-            ));
+            if dep_names.len() > 1 {
+                output::ohai(&format!(
+                    "Installing dependencies for {}: {}",
+                    item.root,
+                    resolve::to_sentence(&dep_names, "and")
+                ));
+            }
         }
-        print_install_header(item, opts, mode);
+        print_install_header(cfg, &plan, item, opts, mode);
         if !opts.quiet {
             // `ohai "Pouring #{downloadable.downloader.basename}"`: the
             // bottle's own name, not the hashed cache file name.
@@ -1022,18 +1025,30 @@ fn depends_on_failed(item: &Item, failed: &HashSet<String>) -> bool {
     item.dependency_names.iter().any(|d| failed.contains(d))
 }
 
-fn print_install_header(item: &Item, opts: &InstallOptions, mode: Mode) {
+fn print_install_header(cfg: &Config, plan: &Plan, item: &Item, opts: &InstallOptions, mode: Mode) {
     if opts.quiet {
         return;
     }
     let name = item.formula.full_name();
+    // What `opt` points at is what an upgrade replaces.
+    let old = (item.action == Action::Upgrade)
+        .then(|| upgrade::opt_keg(cfg, &item.formula))
+        .flatten()
+        .map(|keg| format!("{} ", keg.version));
+    let old = old.unwrap_or_default();
+    let new = item.pkg_version();
     if !item.requested {
-        let verb = if item.action == Action::Upgrade {
-            "Upgrading"
+        let (verb, change) = if item.action == Action::Upgrade && !old.is_empty() {
+            ("Upgrading", format!("{old}-> {new}"))
+        } else if item.action == Action::Upgrade {
+            ("Upgrading", new)
         } else {
-            "Installing"
+            ("Installing", new)
         };
-        output::ohai(&format!("{verb} {} dependency: {name}", item.root));
+        output::ohai(&format!(
+            "{verb} {} dependency: {name} ({change})",
+            item.root
+        ));
         return;
     }
     match item.action {
@@ -1041,8 +1056,17 @@ fn print_install_header(item: &Item, opts: &InstallOptions, mode: Mode) {
         // `upgrade` prints its own `==> Upgrading <name>` header with the
         // version transition before calling in here.
         Action::Upgrade if mode.upgrade => {}
-        Action::Upgrade => output::ohai(&format!("Upgrading {name}")),
-        Action::Install => output::ohai(&format!("Installing {name}")),
+        // `Upgrade.print_upgrade_message` joins the (empty) option list after
+        // the version transition, so the line ends in a space.
+        Action::Upgrade => {
+            output::ohai(&format!("Upgrading {name}"));
+            println!("  {old}-> {new} ");
+        }
+        Action::Install => {}
+    }
+    // `FormulaInstaller#install_dependencies` turns the header on.
+    if !plan.dependencies_of(&name).is_empty() {
+        output::ohai(&format!("Installing {name}"));
     }
 }
 

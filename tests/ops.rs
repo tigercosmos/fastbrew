@@ -235,7 +235,6 @@ fn installs_hello_without_relocation() {
 
     let out = sb.ok(&["install", "hello"]);
     assert!(out.contains("==> Fetching hello"), "{out}");
-    assert!(out.contains("==> Installing hello"), "{out}");
     assert!(out.contains("==> Pouring hello--"), "{out}");
     assert!(
         out.contains("🍺  ") && out.contains("files,"),
@@ -275,11 +274,7 @@ fn installs_jq_with_its_dependency_and_writes_homebrew_receipts() {
         "{out}"
     );
     assert!(
-        out.contains("==> Installing dependencies for jq: oniguruma"),
-        "{out}"
-    );
-    assert!(
-        out.contains("==> Installing jq dependency: oniguruma"),
+        out.contains("==> Installing jq dependency: oniguruma ("),
         "{out}"
     );
     assert!(out.contains("==> Installing jq"), "{out}");

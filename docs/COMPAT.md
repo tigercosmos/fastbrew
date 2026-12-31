@@ -537,9 +537,9 @@ Pinning a cask (`brew pin --cask`, Homebrew 6) is a relative symlink
 `$PREFIX/var/homebrew/pinned_casks/<token>` -> `Caskroom/<token>/<version>`
 (`Cask#pin`). `pinned?` needs it to resolve, `pinned_version` is the basename
 it points at, and `unpin` drops it even when it dangles. `Cask::Upgrade` never
-upgrades a pinned cask and reports `Not upgrading N pinned package(s):`
-followed by `<full_name> <installed_version> -> <new version>` — `ofail` when casks were named,
-`opoo` for the sweep. `outdated --verbose` appends `[pinned at <version>]`.
+upgrades a pinned cask: `upgrade` lists it under `==> 1 Pinned cask` as
+`<full_name> <installed_version> -> <new version>`, after `Error: Not upgrading
+N pinned package(s):` when casks were named. `outdated --verbose` appends `[pinned at <version>]`.
 Pinning a cask with `auto_updates true` warns that it may update itself
 anyway.
 
@@ -589,8 +589,7 @@ are *not* installed on one space-separated line, then
 uninstalled dependency (`Install.print_dry_run_casks` with
 `include_installed: false`); an already-installed cask produces no output at
 all, even when it is outdated. `upgrade --cask` prints
-`==> Would upgrade N outdated packages:` (`Cask::Upgrade.show_upgrade_summary`)
-followed by `<full name> <old> -> <new>` per cask. `brew reinstall` has no
+the plan of 9, which casks share with formulae. `brew reinstall` has no
 `--dry-run` switch, so fastbrew's `reinstall --cask -n` wording is its own.
 `uninstall --cask --dry-run`
 prints `Would uninstall Cask <token>`, under `--zap` too.
@@ -783,7 +782,7 @@ Requested packages end in their download size, `(2.4MB)`; it comes from the
 bottle manifest, which a plan therefore downloads, and is left out when that
 fails. DIFFERENCE: a dependency shared by two of the named formulae, or named
 itself, is listed once, not under each of them. Install progress:
-`==> Fetching hello`, `==> Downloading https://ghcr.io/v2/homebrew/core/hello/manifests/sha256:<digest>`, `Already downloaded: <path>` or a progress bar, `==> Pouring hello--2.12.3.arm64_tahoe.bottle.1.tar.gz`, `🍺  /opt/homebrew/Cellar/hello/2.12.3: 8 files, 186KB`. `Pouring` names the bottle, not the hashed cache file it was read from. Dependencies print `==> Installing dependencies for jq: oniguruma` then `==> Installing jq dependency: oniguruma`, and after everything `==> Installing jq`; with several formulae named, each gets its own heading listing only its own dependencies. DIFFERENCE: a formula that is both named on the command line and another named formula's dependency is installed once, as a requested formula, and is left out of the dependency headings and of `--dry-run`'s `Would install <n> dependencies for <formula>:` block. Homebrew builds one `FormulaInstaller` per named formula and lists such a formula in both places (its `print_dry_run_dependencies` takes a `skip_formula_names:` argument for exactly this, which `install` does not pass). Plan entries are keyed by full name, so `jq` and `user/repo/jq` stay two packages; because one rack cannot hold both, planning fails before anything is locked or fetched with `Error: Formulae with the same name from different taps cannot be installed at the same time:` followed by the two full names and a `brew uninstall <name>` hint. Homebrew has no message for the pair named in one run: it installs the first and then refuses the second in `install/check.rb` with "<name> was installed from the <tap> tap but you are trying to install it from the <tap> tap".
+`==> Fetching hello`, `==> Downloading https://ghcr.io/v2/homebrew/core/hello/manifests/sha256:<digest>`, `Already downloaded: <path>` or a progress bar, `==> Pouring hello--2.12.3.arm64_tahoe.bottle.1.tar.gz`, `🍺  /opt/homebrew/Cellar/hello/2.12.3: 8 files, 186KB`. `Pouring` names the bottle, not the hashed cache file it was read from. Dependencies print `==> Installing jq dependency: oniguruma (6.9.10)` (or `==> Upgrading jq dependency: oniguruma (6.9.9 -> 6.9.10)`), after `==> Installing dependencies for <formula>: a and b` when there are several, and `==> Installing jq` follows them; a formula without missing dependencies has no such line; with several formulae named, each gets its own heading listing only its own dependencies. DIFFERENCE: a formula that is both named on the command line and another named formula's dependency is installed once, as a requested formula, and is left out of the dependency headings and of `--dry-run`'s `Would install <n> dependencies for <formula>:` block. Homebrew builds one `FormulaInstaller` per named formula and lists such a formula in both places (its `print_dry_run_dependencies` takes a `skip_formula_names:` argument for exactly this, which `install` does not pass). Plan entries are keyed by full name, so `jq` and `user/repo/jq` stay two packages; because one rack cannot hold both, planning fails before anything is locked or fetched with `Error: Formulae with the same name from different taps cannot be installed at the same time:` followed by the two full names and a `brew uninstall <name>` hint. Homebrew has no message for the pair named in one run: it installs the first and then refuses the second in `install/check.rb` with "<name> was installed from the <tap> tap but you are trying to install it from the <tap> tap".
 
 DIFFERENCE: fastbrew applies that same check to every command that acts on an
 installed rack, not just `install`. `Formulary.to_rack` reduces a tap-qualified

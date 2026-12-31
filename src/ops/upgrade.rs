@@ -167,6 +167,12 @@ pub fn run_formulae(
 ) -> Result<Vec<FormulaEntry>> {
     let mut upgraded = Vec::new();
     for (formula, change) in &plan.targets {
+        // Already upgraded as a dependency of an earlier one.
+        if outdated::check(cfg, &formula.entry, false, None).is_none() {
+            summary.done.push(change.clone());
+            upgraded.push(formula.entry.clone());
+            continue;
+        }
         if !opts.quiet {
             output::ohai(&format!("Upgrading {}", formula.name));
             // `Upgrade.print_upgrade_message` joins the (empty) option list
