@@ -693,7 +693,7 @@ fn add_tap_cask(sb: &Sandbox, token: &str, version: &str, tap: &str, formula: &s
     std::fs::create_dir_all(caskroom.join(version)).unwrap();
     std::fs::create_dir_all(caskroom.join(".metadata")).unwrap();
     let receipt = serde_json::json!({
-        "homebrew_version": "6.0.22",
+        "homebrew_version": "7.0.24",
         "loaded_from_api": true,
         "loaded_from_internal_api": true,
         "uninstall_flight_blocks": false,

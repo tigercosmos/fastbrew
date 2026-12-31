@@ -21,7 +21,7 @@ Working end to end on Apple Silicon macOS: formula install/upgrade/uninstall
 from bottles (with relocation and code signing), casks (dmg/zip/pkg
 containers, all common artifact kinds), taps, services, update, cleanup,
 pin, and every common query command. Kegs and Caskroom entries are
-byte-compatible with Homebrew 6: `brew` can list, upgrade and uninstall what
+byte-compatible with Homebrew 7: `brew` can list, upgrade and uninstall what
 fastbrew installed and vice versa. Linux is not supported yet.
 
 See `docs/DESIGN.md` for the architecture and `docs/COMPAT.md` for the

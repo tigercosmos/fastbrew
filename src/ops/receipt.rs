@@ -253,7 +253,7 @@ mod tests {
         let json = receipt.to_json_string();
         // Homebrew 6 dropped `installed_as_dependency`.
         assert!(!json.contains("installed_as_dependency"), "{json}");
-        assert!(json.contains("\"homebrew_version\": \"6.0.22\""), "{json}");
+        assert!(json.contains("\"homebrew_version\": \"7.0.24\""), "{json}");
         assert!(json.contains("\"declared_directly\": true"), "{json}");
         assert!(
             json.contains("internal/packages."),

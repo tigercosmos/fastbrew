@@ -1151,7 +1151,7 @@ mod tests {
 
     fn sample_payload() -> String {
         serde_json::json!({
-            "metadata": {"homebrew_version": "6.0.22", "bottle_tag": "arm64_tahoe", "generated_at": 1},
+            "metadata": {"homebrew_version": "7.0.24", "bottle_tag": "arm64_tahoe", "generated_at": 1},
             "formulae": {
                 "hello": {
                     "desc": "Program providing model for GNU coding standards",

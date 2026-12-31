@@ -502,7 +502,7 @@ fn which_formula_finds_executables() {
 fn config_reports_the_sandbox() {
     let sandbox = sandbox_or_skip!();
     let out = sandbox.stdout(&["config"]);
-    assert!(out.contains("HOMEBREW_VERSION: 6.0.22\n"), "{out}");
+    assert!(out.contains("HOMEBREW_VERSION: 7.0.24\n"), "{out}");
     assert!(
         out.contains(&format!("HOMEBREW_PREFIX: {}\n", sandbox.prefix.display())),
         "{out}"

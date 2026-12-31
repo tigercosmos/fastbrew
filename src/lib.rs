@@ -28,7 +28,7 @@ pub mod version;
 /// The Homebrew version whose behavior and receipt format fastbrew emulates.
 /// Written verbatim into `homebrew_version` fields; Homebrew parses it as a
 /// version, so it must stay a plain dotted version string.
-pub const HOMEBREW_COMPAT_VERSION: &str = "6.0.22";
+pub const HOMEBREW_COMPAT_VERSION: &str = "7.0.24";
 
 /// fastbrew's own version, shown by `fastbrew --version`.
 pub const FASTBREW_VERSION: &str = env!("CARGO_PKG_VERSION");

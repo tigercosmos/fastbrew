@@ -292,7 +292,7 @@ fn installs_jq_with_its_dependency_and_writes_homebrew_receipts() {
         "unexpected receipt keys:\n{text}"
     );
     let jq = sb.receipt_json("jq", &jq_version);
-    assert_eq!(jq["homebrew_version"], "6.0.22");
+    assert_eq!(jq["homebrew_version"], "7.0.24");
     assert_eq!(jq["installed_on_request"], true);
     assert_eq!(jq["poured_from_bottle"], true);
     assert_eq!(jq["loaded_from_internal_api"], true);
@@ -901,7 +901,7 @@ fn builds_a_receipt_from_a_bottle_tab() {
     assert_eq!(mandatory_receipt_keys(&text), RECEIPT_KEYS, "{text}");
     // Build-time fields are the tab's, install-time fields ours.
     let value: serde_json::Value = serde_json::from_str(&text).unwrap();
-    assert_eq!(value["homebrew_version"], "6.0.22");
+    assert_eq!(value["homebrew_version"], "7.0.24");
     assert_eq!(value["source_modified_time"], 1_773_700_688u64);
     assert_eq!(value["built_on"]["xcode"], "26.4");
     assert_eq!(value["time"], 1_778_031_361u64);

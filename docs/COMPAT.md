@@ -1,6 +1,6 @@
 # Homebrew compatibility reference
 
-Facts fastbrew must reproduce, verified against Homebrew 6.0.22 on 2026-09-14.
+Facts fastbrew must reproduce, verified against Homebrew 7.0.24 on 2026-12-31.
 Paths below use `$PREFIX` for `HOMEBREW_PREFIX` (default `/opt/homebrew` on
 Apple Silicon, `/usr/local` on Intel, `/home/linuxbrew/.linuxbrew` on Linux),
 `$CELLAR` for `$PREFIX/Cellar` and `$CACHE` for `HOMEBREW_CACHE` (default
@@ -270,7 +270,7 @@ indent, key order as below; keys `built_prefix`, `padded_prefix`,
 
 ```json
 {
-  "homebrew_version": "6.0.22",
+  "homebrew_version": "7.0.24",
   "used_options": [],
   "unused_options": [],
   "built_as_bottle": true,
@@ -312,7 +312,7 @@ direct deps, each with the installed pkg_version. Homebrew 7 adds each
 dependency's `compatibility_version` from its formula, omitted when the formula
 sets none; `source.versions.compatibility_version` stays null for a poured
 keg. `homebrew_version`: use the
-Homebrew version fastbrew emulates (constant, currently `6.0.22`); do not
+Homebrew version fastbrew emulates (constant, currently `7.0.24`); do not
 append text, Homebrew parses it as a `Version`. `time` is install time in
 seconds. `source.path` is the API file path. `installed_on_request` is false
 for dependencies.
@@ -416,7 +416,7 @@ Caskroom: `$PREFIX/Caskroom/<token>/<version>/` (staged files, with symlinks to 
 Cask receipt (`INSTALL_RECEIPT.json`):
 
 ```json
-{"homebrew_version": "6.0.22", "loaded_from_api": true, "loaded_from_internal_api": true, "uninstall_flight_blocks": false, "installed_on_request": true, "time": 1757439542, "runtime_dependencies": {}, "source": {"tap": "homebrew/cask", "tap_git_head": "<sha>", "version": "1.1.3", "path": "<api file path>"}, "arch": "arm64", "uninstall_artifacts": [{"app": ["Ghostty.app"]}, {"binary": ["/Applications/Ghostty.app/Contents/MacOS/ghostty"]}, {"zap": [{"trash": [..]}]}], "built_on": {..}}
+{"homebrew_version": "7.0.24", "loaded_from_api": true, "loaded_from_internal_api": true, "uninstall_flight_blocks": false, "installed_on_request": true, "time": 1757439542, "runtime_dependencies": {}, "source": {"tap": "homebrew/cask", "tap_git_head": "<sha>", "version": "1.1.3", "path": "<api file path>"}, "arch": "arm64", "uninstall_artifacts": [{"app": ["Ghostty.app"]}, {"binary": ["/Applications/Ghostty.app/Contents/MacOS/ghostty"]}, {"zap": [{"trash": [..]}]}], "built_on": {..}}
 ```
 
 `Cask::Tab#to_json` writes exactly these keys, in this order. Receipts from

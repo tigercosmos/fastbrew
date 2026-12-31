@@ -253,7 +253,7 @@ impl Sandbox {
         std::fs::create_dir_all(keg.join("bin")).unwrap();
         std::fs::write(keg.join("bin").join(name), "#!/bin/sh\n").unwrap();
         let receipt = serde_json::json!({
-            "homebrew_version": "6.0.22",
+            "homebrew_version": "7.0.24",
             "used_options": [],
             "unused_options": [],
             "built_as_bottle": true,
