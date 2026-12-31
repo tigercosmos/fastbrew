@@ -500,7 +500,7 @@ fn update_reports_the_taps_it_moved() {
         sandbox
             .cmd()
             .args(args)
-            .env("HOMEBREW_API_DOMAIN", "http://127.0.0.1:1/api")
+            .env("HTTPS_PROXY", "http://127.0.0.1:1")
             .env("HOMEBREW_CURL_RETRIES", "0")
             .output()
             .expect("run fastbrew")
@@ -671,7 +671,7 @@ fn a_tapped_name_plans_the_taps_formula_not_the_core_one() {
     let plan = combined(&out);
     assert!(plan.contains("==> Would install 1 formula:"), "{plan}");
     assert!(
-        plan.lines().any(|l| l.trim() == "jq"),
+        plan.lines().any(|l| l == "review/fixture/jq 99.0"),
         "the tap's jq is the only thing planned:\n{plan}"
     );
     assert!(

@@ -287,10 +287,7 @@ impl Index {
     ) -> Result<Index> {
         let bytes = std::fs::read(source)?;
         let payload = super::jws::verify(&bytes).map_err(|reason| {
-            Error::user(format!(
-                "Failed to verify integrity ({reason}) of:\n  {}\nPotential MITM attempt detected. Please run `brew update` and try again.",
-                source.display()
-            ))
+            super::fetch::verification_error(&reason, &source.display().to_string())
         })?;
         let encoded = encode_payload(&payload, fp)?;
         let path = index_path(cfg, tag, fp);

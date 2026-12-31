@@ -313,12 +313,12 @@ fn completions_link_state_round_trips() {
 #[test]
 fn update_falls_back_to_the_cached_api_file_when_offline() {
     let sandbox = sandbox_or_skip!();
-    // Point the API at a port nothing listens on: the cached file has to be
+    // Send requests to a port nothing listens on: the cached file has to be
     // enough, with the warning `fetch_api_file` prints.
     let out = sandbox
         .cmd()
         .args(["update"])
-        .env("HOMEBREW_API_DOMAIN", "http://127.0.0.1:1/api")
+        .env("HTTPS_PROXY", "http://127.0.0.1:1")
         .env("HOMEBREW_CURL_RETRIES", "0")
         .output()
         .expect("run fastbrew");
@@ -374,8 +374,14 @@ fn naming_a_dependency_does_not_duplicate_it_in_the_plan() {
     let plan = combined(&out);
 
     assert!(plan.contains("==> Would install 2 formulae:"), "{plan}");
+    let named: Vec<&str> = plan
+        .lines()
+        .skip_while(|l| !l.starts_with("==> Would install"))
+        .skip(1)
+        .filter_map(|l| l.split(' ').next())
+        .collect();
     assert!(
-        plan.lines().any(|l| l == "jq oniguruma"),
+        named == ["jq", "oniguruma"],
         "both are requested, in the order they were named:\n{plan}"
     );
     assert_eq!(

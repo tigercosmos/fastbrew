@@ -13,12 +13,34 @@ Apple Silicon, `/usr/local` on Intel, `/home/linuxbrew/.linuxbrew` on Linux),
 
 `GET https://formulae.brew.sh/api/internal/packages.<bottle_tag>.jws.json`
 (`HOMEBREW_API_DOMAIN` overrides the domain). The server sends `ETag`,
-`Last-Modified`, `Cache-Control: max-age=600`, gzip when asked. Homebrew
-fetches with `curl --compressed --time-cond <cached file>` and touches the
-cached file's mtime after a successful revalidation. Cache path:
+`Last-Modified`, `Cache-Control: max-age=600`, gzip when asked. Cache path:
 `$CACHE/api/internal/packages.<bottle_tag>.jws.json`. Homebrew also writes
 sidecars `.payload` and `.payload.index` next to it; fastbrew must not depend
 on them and must not break Homebrew by deleting them.
+
+Revalidation, the same for every file of 1.1 and shared by both tools
+(`api/fetch.rb`, `api/download.rb`, `fetch_api_file` in `cmd/update.sh`):
+
+- `<file>.etag` holds the `ETag` header as `curl --etag-save` writes it (one
+  line, quotes and `W/` included), `<file>.etag.url` the exact URL it came from,
+  without a newline. Homebrew 7 sends `If-None-Match` only when the cached file
+  and the ETag are not empty and the URL is the one it asks. Homebrew 6 sent
+  `If-Modified-Since` with the mtime.
+- A new body replaces the file, then its validators; an answer without an
+  `ETag` removes them. A 304 keeps all three. Either touches the file, whose
+  mtime is when it was last known to be current; a failed request leaves it
+  alone and prints `Warning: <file name>: update failed, falling back to cached
+  version.`
+- A conditional request that breaks off (curl's exit code 56) is sent once more
+  without the ETag. When `HOMEBREW_API_DOMAIN` fails, the default domain is
+  asked, unconditionally and without saving its ETag.
+- `$PREFIX/var/homebrew/locks/<file name>.download.lock` is held meanwhile. A
+  second process waits for it, then looks at the mtime again before it asks.
+- Without `update`, the packages file is good for 7 days and the plain JSON
+  files for an hour.
+- `brew update` removes the files (and sidecars) of other macOS versions, those
+  Homebrew no longer downloads, and `$CACHE/api/formula_aliases.txt` when the
+  packages file changed, which `brew` then writes again.
 
 Other endpoints (same domain, same JWS wrapping unless noted):
 `formula.jws.json` (35 MB, full v2 schema for all formulae),
@@ -39,8 +61,10 @@ salt length equal to the digest length, over the bytes
 `<protected_b64> + "." + <payload string exactly as it appears in the JSON>`
 using the public key below (`Library/Homebrew/api/homebrew-1.pem`). A failed
 verification must delete the cached file and abort with Homebrew's wording:
-`Failed to verify integrity (<reason>) of: <url>` / `Potential MITM attempt
-detected. Please run `brew update` and try again.`
+`Failed to verify the data (<reason>) from:` / `  <url>` / `This may be a
+man-in-the-middle (MITM) attack. Run `brew update` and try again.`
+Homebrew replaces the cached file and then verifies it; fastbrew verifies the
+download first.
 
 ```
 -----BEGIN PUBLIC KEY-----

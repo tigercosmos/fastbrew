@@ -230,8 +230,8 @@ cask as predecessor, then uninstall the old version.
 
 `fastbrew update`:
 
-1. Conditional GET of the internal packages file using `If-Modified-Since`
-   from the cached file's mtime (Homebrew uses `curl --time-cond`). On 304 the
+1. Under its download lock, conditional GET of the internal packages file with
+   the `ETag` files it shares with Homebrew (`docs/COMPAT.md` 1.1). On 304 the
    cache is fresh; touch its mtime. On 200 verify the JWS before replacing the
    file atomically, then rebuild the fast index.
 2. `git -C <tap> fetch` and fast-forward each third-party tap concurrently,

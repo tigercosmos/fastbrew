@@ -603,20 +603,7 @@ fn cache_entries(sweeper: &Sweeper<'_>) -> Vec<CacheEntry> {
     add(children(&cfg.cache.join("Cask")), EntryKind::Cask);
     let api = cfg.cache_api();
     if sweeper.opts.scrub {
-        // Keep this system's metadata with its sidecars; other systems' and
-        // orphaned temporary files go.
-        let current = format!("packages.{}.jws.json", Host::detect().bottle_tag());
-        let kept: Vec<String> = ["", ".payload", ".payload.index", ".etag", ".etag.url"]
-            .iter()
-            .map(|suffix| format!("{current}{suffix}"))
-            .collect();
-        let old = children(&api.join("internal"))
-            .into_iter()
-            .filter(|p| {
-                let name = base_name(p);
-                name.starts_with("packages.") && name.contains(".jws.json") && !kept.contains(&name)
-            })
-            .collect();
+        let old = crate::api::fetch::other_systems_packages(cfg, &Host::detect().bottle_tag());
         add(old, EntryKind::ApiPackage);
     }
     add(children(&api.join("cask")), EntryKind::ApiPackage);

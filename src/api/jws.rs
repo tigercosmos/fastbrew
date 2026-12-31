@@ -74,7 +74,7 @@ fn urlsafe_decode64(value: &str) -> std::result::Result<Vec<u8>, JwsError> {
 ///
 /// Returns `Err(Error::User(reason))` with Homebrew's wording for the reason
 /// (`key not found`, `invalid algorithm`, `signature mismatch`); callers wrap
-/// it in the "Failed to verify integrity" message.
+/// it in the "Failed to verify the data" message.
 pub fn verify_and_extract_payload(json: &[u8]) -> Result<String> {
     Ok(verify(json)?)
 }

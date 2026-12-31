@@ -2065,7 +2065,7 @@ fn update_fails_when_a_taps_remote_cannot_be_fetched() {
     let update = |env: &Env| {
         env.cmd()
             .args(["update"])
-            .env("HOMEBREW_API_DOMAIN", "http://127.0.0.1:1/api")
+            .env("HTTPS_PROXY", "http://127.0.0.1:1")
             .env("HOMEBREW_CURL_RETRIES", "0")
             .output()
             .expect("run fastbrew")

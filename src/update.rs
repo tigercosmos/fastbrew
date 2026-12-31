@@ -159,7 +159,11 @@ pub fn update(cfg: &Config, force: bool, quiet: bool, auto: bool) -> Result<Upda
     );
     report.tap_failures = taps.failures;
     let moved_taps = taps.changed;
-    report.api_updated = api? == FetchOutcome::Updated;
+    let outcome = api?;
+    report.api_updated = outcome == FetchOutcome::Updated;
+    if outcome != FetchOutcome::Offline {
+        fetch::remove_superseded_files(cfg, &tag, report.api_updated);
+    }
 
     // Rebuild (or reuse) the fast index for the current file.
     let index = if report.api_updated {
