@@ -886,15 +886,17 @@ fn finish_item(
     let poured_at = receipt::now();
 
     // 9. optlink, then link unless keg-only.
-    let aliases = item.formula.aliases.clone();
-    keg::link::optlink(cfg, &keg, &aliases, &item.formula.oldnames)?;
+    //
     // `Homebrew::Install.install_formula` unlinks the kegs being replaced
-    // before the new one is linked, so their symlinks never collide.
+    // first: their symlinks would collide, and `unlink` takes the `opt`
+    // records of the aliases along.
     for existing in &item.existing {
         if existing.path != keg.path {
             let _ = keg::link::unlink(cfg, existing, LinkOptions::default());
         }
     }
+    let aliases = item.formula.aliases.clone();
+    keg::link::optlink(cfg, &keg, &aliases, &item.formula.oldnames)?;
     let mut link_failed: Option<String> = None;
     if should_link(cfg, item) {
         // A stale record from a previous keg would block the link.

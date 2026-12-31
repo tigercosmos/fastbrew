@@ -514,6 +514,24 @@ fn the_upgrade_lifecycle_from_outdated_to_pinned_and_back() {
     assert_eq!(ok(&sb, &["outdated"]), "");
 }
 
+/// A keg-only formula is not linked again, so nothing puts the `opt` records
+/// of its aliases back if unlinking the old keg removes them.
+#[test]
+fn upgrading_a_keg_only_formula_keeps_its_aliases() {
+    let sb = sandbox_or_skip!();
+    network_or_skip!();
+
+    ok(&sb, &["install", "sqlite"]);
+    let current = api_pkg_version("sqlite");
+    let alias = sb.prefix.join("opt/sqlite3");
+    assert!(alias.exists(), "{} is missing", alias.display());
+    fake_older_keg(&sb, "sqlite", &current, &older_version(&current));
+
+    ok(&sb, &["upgrade", "sqlite"]);
+    let target = std::fs::read_link(&alias).expect("opt/sqlite3");
+    assert_eq!(target, Path::new("../Cellar/sqlite").join(&current));
+}
+
 /// A dependency that `upgrade` takes along is not poured again when its own
 /// turn comes, and still counts as upgraded.
 #[test]
