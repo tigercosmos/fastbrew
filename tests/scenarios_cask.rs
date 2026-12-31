@@ -2191,10 +2191,10 @@ fn a_services_keg_is_listed_until_it_is_uninstalled() {
     let name = "scenario-svc";
     let keg = install_service_keg(&env, name, "1.0");
 
-    // The keg carries both generated files, under the legacy plist label.
-    let plist = keg.join(format!("homebrew.mxcl.{name}.plist"));
+    // The keg carries both generated files, under Homebrew's label.
+    let plist = keg.join(format!("sh.brew.{name}.plist"));
     assert!(plist.is_file(), "{} missing", plist.display());
-    assert!(keg.join(format!("homebrew.{name}.service")).is_file());
+    assert!(keg.join(format!("sh.brew.{name}.service")).is_file());
 
     // `print_table`: the status column is 15 wide, the header 15 - 9.
     let table = env.stdout(&["services", "list"]);
@@ -2218,15 +2218,13 @@ fn a_services_keg_is_listed_until_it_is_uninstalled() {
     let info = env.stdout(&["services", "info", name]);
     assert_eq!(
         info,
-        format!(
-            "{name} (homebrew.mxcl.{name})\nRunning: false\nLoaded: false\nSchedulable: false\n"
-        )
+        format!("{name} (sh.brew.{name})\nRunning: false\nLoaded: false\nSchedulable: false\n")
     );
     let info_json: serde_json::Value =
         serde_json::from_str(&env.stdout(&["services", "info", "--json", name])).expect("json");
     assert_eq!(
         info_json[0]["service_name"],
-        serde_json::json!(format!("homebrew.mxcl.{name}"))
+        serde_json::json!(format!("sh.brew.{name}"))
     );
     assert_eq!(info_json[0]["loaded"], serde_json::json!(false));
 
@@ -2242,7 +2240,7 @@ fn a_services_keg_is_listed_until_it_is_uninstalled() {
     assert_eq!(out.status.code(), Some(1));
     assert_eq!(
         support::strip_ansi(&String::from_utf8_lossy(&out.stderr)).trim(),
-        "Error: Formula `jq` has not implemented #plist, #service or provided a locatable service file."
+        "Error: Invalid usage: Formula `jq` has not implemented #plist, #service or provided a locatable service file."
     );
 
     // A formula that is not installed at all fails in name resolution.
@@ -2260,7 +2258,7 @@ fn a_services_keg_is_listed_until_it_is_uninstalled() {
     assert_eq!(env.stdout(&["services", "list", "--json"]).trim(), "[]");
     assert_eq!(
         env.stdout(&["services", "cleanup"]).trim(),
-        "All user-space services OK, nothing cleaned..."
+        "No unused user services or service files found."
     );
 }
 
@@ -2300,16 +2298,16 @@ fn installing_a_formula_with_a_service_writes_its_launchd_files() {
     );
 
     let keg = env.sandbox.prefix.join("Cellar").join(name).join(&version);
-    let plist = keg.join(format!("homebrew.mxcl.{name}.plist"));
+    let plist = keg.join(format!("sh.brew.{name}.plist"));
     assert!(plist.is_file(), "{} is missing", plist.display());
     assert!(
-        keg.join(format!("homebrew.{name}.service")).is_file(),
+        keg.join(format!("sh.brew.{name}.service")).is_file(),
         "the systemd unit is missing"
     );
     let text = std::fs::read_to_string(&plist).expect("read the plist");
     assert!(
         text.contains(&format!(
-            "<key>Label</key>\n\t<string>homebrew.mxcl.{name}</string>"
+            "<key>Label</key>\n\t<string>sh.brew.{name}</string>"
         )),
         "{text}"
     );
@@ -2339,21 +2337,18 @@ fn installing_a_formula_with_a_service_writes_its_launchd_files() {
         .expect("the service is listed");
     assert_eq!(row["status"], serde_json::json!("none"));
     assert_eq!(row["user"], serde_json::Value::Null);
-    // The path may be reported through its canonical form (`/private/var`
-    // under a temporary prefix), so only the keg-relative part is asserted.
-    assert!(
-        row["file"].as_str().is_some_and(|f| f.ends_with(&format!(
-            "Cellar/{name}/{version}/homebrew.mxcl.{name}.plist"
-        ))),
-        "{row}"
+    assert_eq!(
+        row["file"],
+        serde_json::json!(format!(
+            "{}/opt/{name}/sh.brew.{name}.plist",
+            env.sandbox.prefix.display()
+        ))
     );
 
     let info = env.stdout(&["services", "info", name]);
     assert_eq!(
         info,
-        format!(
-            "{name} (homebrew.mxcl.{name})\nRunning: false\nLoaded: false\nSchedulable: false\n"
-        )
+        format!("{name} (sh.brew.{name})\nRunning: false\nLoaded: false\nSchedulable: false\n")
     );
     let info_json: serde_json::Value =
         serde_json::from_str(&env.stdout(&["services", "info", "--json", name])).expect("json");
@@ -2371,7 +2366,7 @@ fn installing_a_formula_with_a_service_writes_its_launchd_files() {
     assert_eq!(env.stdout(&["services", "list", "--json"]).trim(), "[]");
     assert_eq!(
         env.stdout(&["services", "cleanup"]).trim(),
-        "All user-space services OK, nothing cleaned..."
+        "No unused user services or service files found."
     );
 }
 
@@ -2414,7 +2409,7 @@ fn sudo_service_user_needs_a_username_and_root() {
     assert_eq!(out.status.code(), Some(1));
     assert_eq!(
         support::strip_ansi(&String::from_utf8_lossy(&out.stderr)).trim(),
-        "Error: `fastbrew services --sudo-service-user` is supported only when running as root!"
+        "Error: Invalid usage: `--sudo-service-user` requires root privileges."
     );
     assert_eq!(
         env.stdout(&["services", "list"]),
@@ -2424,7 +2419,7 @@ fn sudo_service_user_needs_a_username_and_root() {
     assert!(
         !env.sandbox
             .home
-            .join("Library/LaunchAgents/homebrew.mxcl.scenario-svc.plist")
+            .join("Library/LaunchAgents/sh.brew.scenario-svc.plist")
             .exists(),
         "nothing may be installed into LaunchAgents"
     );

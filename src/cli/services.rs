@@ -9,7 +9,7 @@ use clap::Args;
 use crate::error::{Error, Result};
 use crate::output;
 use crate::resolve;
-use crate::services::{self, ServiceInfo};
+use crate::services::{self, KegService, ServiceInfo};
 
 use super::Ctx;
 
@@ -70,7 +70,7 @@ pub fn services(ctx: &Ctx, args: &ServicesArgs) -> Result<()> {
             Some(name) => (name, args.names.clone()),
             None => {
                 return Err(Error::user(format!(
-                    "Unknown subcommand: {raw}\nUsage: fastbrew services [list|info|start|stop|restart|run|kill|cleanup]"
+                    "Invalid usage: unknown subcommand: `{raw}`"
                 )));
             }
         },
@@ -81,13 +81,13 @@ pub fn services(ctx: &Ctx, args: &ServicesArgs) -> Result<()> {
         None => None,
         Some(user) if user.trim().is_empty() => {
             return Err(Error::user(
-                "Invalid usage: `fastbrew services --sudo-service-user` requires a username.",
+                "Invalid usage: `--sudo-service-user` requires a username.",
             ));
         }
         Some(user) => {
             if !services::launchd::is_root() {
                 return Err(Error::user(
-                    "`fastbrew services --sudo-service-user` is supported only when running as root!",
+                    "Invalid usage: `--sudo-service-user` requires root privileges.",
                 ));
             }
             Some(user)
@@ -109,10 +109,25 @@ pub fn services(ctx: &Ctx, args: &ServicesArgs) -> Result<()> {
         }
     }
 
+    // `Cli.take_root_ownership?` hands the files of the formula to root.
+    if services::launchd::is_root() && matches!(sub, "start" | "restart") && sudo_user.is_none() {
+        return ctx.delegate(&format!(
+            "`services {sub}` as root is not implemented by fastbrew"
+        ));
+    }
+    if args.all && !names.is_empty() {
+        output::opoo("Ignoring the named formulae because `--all` is set.");
+    }
+
     match sub {
         "list" => list(ctx, args),
         "info" => info(ctx, args, &names),
-        "cleanup" => services::cleanup(&ctx.cfg),
+        "cleanup" => {
+            let index = ctx.index()?;
+            services::cleanup(&ctx.cfg, &|name| {
+                resolve::resolve_formula(&ctx.cfg, index, name).ok()
+            })
+        }
         _ => act(ctx, args, sub, &names, sudo_user),
     }
 }
@@ -141,19 +156,13 @@ fn list(ctx: &Ctx, args: &ServicesArgs) -> Result<()> {
 }
 
 fn info(ctx: &Ctx, args: &ServicesArgs, names: &[String]) -> Result<()> {
-    let infos: Vec<ServiceInfo> = if args.all {
-        services::available_services(&ctx.cfg, None, false)
-    } else {
-        check(names)?;
-        let index = ctx.index()?;
-        let mut out = Vec::new();
-        for name in names {
-            // `Formulary.factory` first: an unknown name is the error shown.
-            let formula = resolve::resolve_formula(&ctx.cfg, index, name)?;
-            out.push(services::info_or_default(&ctx.cfg, &formula.name));
-        }
-        out
-    };
+    let infos: Vec<ServiceInfo> = targets(ctx, args, "info", names)?
+        .iter()
+        .map(|service| service.info(&ctx.cfg))
+        .collect();
+    if infos.is_empty() {
+        return Ok(());
+    }
     if args.json {
         println!("{}", services::info_json(&infos));
         return Ok(());
@@ -168,10 +177,42 @@ fn info(ctx: &Ctx, args: &ServicesArgs, names: &[String]) -> Result<()> {
 fn check(names: &[String]) -> Result<()> {
     if names.is_empty() {
         return Err(Error::user(
-            "Formula(e) missing, please provide a formula name or use `--all`.",
+            "Invalid usage: Specify a formula name or use `--all`.",
         ));
     }
     Ok(())
+}
+
+/// `Services.targets`.
+fn targets(ctx: &Ctx, args: &ServicesArgs, sub: &str, names: &[String]) -> Result<Vec<KegService>> {
+    let index = ctx.index()?;
+    if !args.all {
+        check(names)?;
+        // `Formulary.factory`: an unknown name fails here, and a formula that
+        // is not installed does not.
+        return names
+            .iter()
+            .map(|name| {
+                let formula = resolve::resolve_formula(&ctx.cfg, index, name)?;
+                Ok(services::formula_service(&ctx.cfg, &formula))
+            })
+            .collect();
+    }
+    // `start` only touches what is not loaded, `stop` only what is.
+    let (loaded, skip_root) = match sub {
+        "start" => (Some(false), !services::launchd::is_root()),
+        "stop" => (Some(true), !services::launchd::is_root()),
+        _ => (None, false),
+    };
+    Ok(services::available_services(&ctx.cfg, loaded, skip_root)
+        .into_iter()
+        .filter_map(
+            |s| match resolve::resolve_formula(&ctx.cfg, index, &s.name) {
+                Ok(formula) => Some(services::formula_service(&ctx.cfg, &formula)),
+                Err(_) => services::read_keg_service(&ctx.cfg, &s.name),
+            },
+        )
+        .collect())
 }
 
 fn act(
@@ -181,42 +222,21 @@ fn act(
     names: &[String],
     sudo_user: services::SudoUser<'_>,
 ) -> Result<()> {
-    let targets: Vec<String> = if args.all {
-        // `targets`: `start` only touches what is not loaded, `stop` only
-        // what is.
-        let loaded = match sub {
-            "start" => Some(false),
-            "stop" => Some(true),
-            _ => None,
-        };
-        services::available_services(&ctx.cfg, loaded, sudo_user.is_none())
-            .into_iter()
-            .map(|s| s.name)
-            .collect()
-    } else {
-        check(names)?;
-        // `Cli.targets` builds a `FormulaWrapper` around `Formulary.factory`,
-        // so an unknown name fails in resolution, not with "not installed".
-        let index = ctx.index()?;
-        let mut resolved = Vec::with_capacity(names.len());
-        for name in names {
-            resolved.push(resolve::resolve_formula(&ctx.cfg, index, name)?.name);
-        }
-        resolved
-    };
-
+    let targets = targets(ctx, args, sub, names)?;
+    let mut cfg = ctx.cfg.clone();
+    cfg.verbose |= ctx.verbose;
     let action = match sub {
         "start" => services::start,
         "stop" => services::stop,
-        "restart" => services::restart,
+        "restart" => return services::restart(&cfg, &targets, sudo_user),
         "run" => services::run,
         "kill" => services::kill,
         other => {
             return Err(Error::user(format!("Unknown subcommand: {other}")));
         }
     };
-    for name in &targets {
-        action(&ctx.cfg, name, sudo_user)?;
+    for service in &targets {
+        action(&cfg, service, sudo_user)?;
     }
     Ok(())
 }

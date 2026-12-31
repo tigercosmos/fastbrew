@@ -7,28 +7,60 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-use crate::config::Config;
+use crate::config::{Config, env_flag};
 use crate::error::{Error, Result};
 
 /// `launchctl bootout` exit status meaning the domain does not support the action.
-pub const DOMAIN_ACTION_NOT_SUPPORTED: i32 = 125;
+const DOMAIN_ACTION_NOT_SUPPORTED: i32 = 125;
 
-/// `gui/<uid>` or `system`.
-pub fn domain_target(sudo: bool) -> String {
-    if sudo {
-        "system".to_string()
+/// The domain services are loaded into (`System.domain_target`).
+///
+/// A login session has a `gui` domain; over SSH and under `sudo -u` there may
+/// be none, so the `user` domain is used.
+pub fn domain_target() -> String {
+    let uid = nix::unistd::getuid().as_raw();
+    if is_root() {
+        return "system".to_string();
+    }
+    let Some(reason) = user_domain_reason(uid) else {
+        return format!("gui/{uid}");
+    };
+    static WARNED: std::sync::Once = std::sync::Once::new();
+    WARNED.call_once(|| {
+        if env_flag("HOMEBREW_SERVICES_NO_DOMAIN_WARNING") {
+            return;
+        }
+        crate::output::opoo(&format!(
+            "running {reason}, using user/* instead of gui/* domain."
+        ));
+        if !env_flag("HOMEBREW_NO_ENV_HINTS") {
+            eprintln!("Hide this warning by setting `HOMEBREW_SERVICES_NO_DOMAIN_WARNING=1`.");
+            eprintln!("Hide these hints with `HOMEBREW_NO_ENV_HINTS=1` (see `man brew`).");
+        }
+    });
+    format!("user/{uid}")
+}
+
+fn user_domain_reason(uid: u32) -> Option<&'static str> {
+    use std::os::unix::fs::MetadataExt;
+    // `bin/brew` passes these on with a `HOMEBREW_` prefix.
+    let set = |name: &str| env_flag(name) || env_flag(&format!("HOMEBREW_{name}"));
+    if set("SSH_TTY") && std::fs::metadata("/dev/console").is_ok_and(|m| m.uid() != uid) {
+        Some("over SSH without /dev/console ownership")
+    } else if set("SUDO_USER") {
+        Some("through sudo")
     } else {
-        format!("gui/{}", nix::unistd::getuid().as_raw())
+        None
     }
 }
 
-/// Every domain Homebrew probes for a user service (`System.candidate_domain_targets`).
-pub fn candidate_domain_targets(sudo: bool) -> Vec<String> {
-    if sudo {
-        return vec!["system".to_string()];
+/// Every domain Homebrew probes for a service (`System.candidate_domain_targets`).
+fn candidate_domain_targets() -> Vec<String> {
+    let mut out = vec![domain_target()];
+    if is_root() {
+        return out;
     }
     let uid = nix::unistd::getuid().as_raw();
-    let mut out = vec![domain_target(false)];
     for candidate in [format!("user/{uid}"), format!("gui/{uid}")] {
         if !out.contains(&candidate) {
             out.push(candidate);
@@ -53,8 +85,8 @@ pub fn user_path(cfg: &Config) -> PathBuf {
 }
 
 /// Where a service file belongs for this invocation (`System.path`).
-pub fn dest_dir(cfg: &Config, sudo: bool) -> PathBuf {
-    if sudo || is_root() {
+pub fn dest_dir(cfg: &Config) -> PathBuf {
+    if is_root() {
         boot_path()
     } else {
         user_path(cfg)
@@ -74,87 +106,110 @@ pub fn current_user() -> Option<String> {
         .map(|u| u.name)
 }
 
+/// `System.user_exists?`.
+pub fn user_exists(name: &str) -> bool {
+    current_user().as_deref() == Some(name)
+        || nix::unistd::User::from_name(name).is_ok_and(|u| u.is_some())
+}
+
 /// Path to `launchctl`, or `None` on a system without launchd.
-pub fn launchctl_path() -> Option<PathBuf> {
-    for candidate in ["/bin/launchctl", "/usr/bin/launchctl"] {
-        let p = Path::new(candidate);
-        if p.exists() {
-            return Some(p.to_path_buf());
-        }
+///
+/// launchd belongs to the login session, not to a prefix: from a sandbox its
+/// services are the real ones of whoever runs the tests. A sandboxed run
+/// therefore only talks to the stand-in `FASTBREW_LAUNCHCTL` names, if any.
+fn launchctl_path() -> Option<PathBuf> {
+    if env_flag("FASTBREW_REQUIRE_SANDBOX") {
+        return std::env::var_os("FASTBREW_LAUNCHCTL").map(PathBuf::from);
     }
-    which("launchctl")
+    ["/bin/launchctl", "/usr/bin/launchctl"]
+        .map(PathBuf::from)
+        .into_iter()
+        .find(|p| p.exists())
 }
 
-fn which(name: &str) -> Option<PathBuf> {
-    let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path)
-        .map(|d| d.join(name))
-        .find(|p| p.is_file())
-}
-
-fn run(args: &[&str], sudo: bool) -> Result<Output> {
+fn command(args: &[&str]) -> Result<Command> {
     let launchctl = launchctl_path().ok_or_else(|| {
         Error::user("`brew services` is supported only on macOS or Linux (with systemd)!")
     })?;
-    let mut cmd = if sudo && !is_root() {
-        let mut c = Command::new("/usr/bin/sudo");
-        c.arg("-E").arg("--").arg(&launchctl);
-        c
-    } else {
-        Command::new(&launchctl)
-    };
-    cmd.args(args);
-    cmd.output()
-        .map_err(|e| Error::user(format!("Failed to run {}: {e}", launchctl.display())))
+    let mut command = Command::new(launchctl);
+    command.args(args);
+    Ok(command)
 }
 
-fn run_checked(args: &[&str], sudo: bool) -> Result<()> {
-    let out = run(args, sudo)?;
-    if out.status.success() {
+fn run(args: &[&str]) -> Result<Output> {
+    let mut command = command(args)?;
+    command
+        .output()
+        .map_err(|e| Error::user(format!("Failed to run launchctl: {e}")))
+}
+
+/// `SystemCommand.safe_system`: launchctl reports for itself.
+fn run_checked(args: &[&str]) -> Result<()> {
+    let mut command = command(args)?;
+    let program = command.get_program().to_string_lossy().into_owned();
+    let status = command
+        .status()
+        .map_err(|e| Error::user(format!("Failed to run launchctl: {e}")))?;
+    if status.success() {
         return Ok(());
     }
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    let detail = stderr.trim();
     Err(Error::user(format!(
-        "Failure while executing; `launchctl {}` exited with {}.{}",
+        "Failure while executing; `{program} {}` exited with {}.",
         args.join(" "),
-        out.status.code().unwrap_or(-1),
-        if detail.is_empty() {
-            String::new()
-        } else {
-            format!("\n{detail}")
-        }
+        status.code().unwrap_or(-1),
     )))
 }
 
-pub fn bootstrap(domain: &str, plist: &Path, sudo: bool) -> Result<()> {
-    run_checked(&["bootstrap", domain, &plist.to_string_lossy()], sudo)
+pub fn bootstrap(domain: &str, plist: &Path) -> Result<()> {
+    run_checked(&["bootstrap", domain, &plist.to_string_lossy()])
 }
 
-pub fn bootout(domain: &str, label: &str, sudo: bool) -> Result<()> {
-    run_checked(&["bootout", &format!("{domain}/{label}")], sudo)
+pub fn enable(domain: &str, label: &str) -> Result<()> {
+    run_checked(&["enable", &format!("{domain}/{label}")])
 }
 
-/// `launchctl bootout`, reporting success instead of raising (used by `stop`).
-pub fn try_bootout(domain: &str, label: &str, sudo: bool) -> bool {
-    run(&["bootout", &format!("{domain}/{label}")], sudo)
-        .map(|o| o.status.success())
-        .unwrap_or(false)
+fn bootout_status(domain: &str, label: &str) -> Option<i32> {
+    run(&["bootout", &format!("{domain}/{label}")])
+        .ok()
+        .and_then(|o| o.status.code())
 }
 
-pub fn enable(domain: &str, label: &str, sudo: bool) -> Result<()> {
-    run_checked(&["enable", &format!("{domain}/{label}")], sudo)
+/// `launchctl bootout` of a service that is not known to be loaded.
+pub fn try_bootout(domain: &str, label: &str) -> bool {
+    bootout_status(domain, label) == Some(0)
 }
 
-pub fn kill(domain: &str, label: &str, signal: &str, sudo: bool) -> Result<()> {
-    run_checked(&["kill", signal, &format!("{domain}/{label}")], sudo)
+/// `launchctl stop <label>`.
+pub fn stop(label: &str) {
+    let _ = run(&["stop", label]);
 }
 
-/// `launchctl stop <label>`, the fallback used when `bootout` leaves it running.
-pub fn stop(label: &str, sudo: bool) -> bool {
-    run(&["stop", label], sudo)
-        .map(|o| o.status.success())
-        .unwrap_or(false)
+/// `Cli.launchctl_stop`: boot a loaded service out of every domain, waiting
+/// for it to go. `bootout` returns at once while a service is still shutting
+/// down, so it is asked again each second for up to `max_wait` seconds; zero
+/// waits for as long as it takes.
+pub fn bootout_and_wait(label: &str, max_wait: u64) {
+    let give_up = [Some(libc::ESRCH), Some(DOMAIN_ACTION_NOT_SUPPORTED), None];
+    for domain in candidate_domain_targets() {
+        if !service_loaded(label) {
+            break;
+        }
+        let mut waited = 0;
+        loop {
+            let status = bootout_status(&domain, label);
+            if give_up.contains(&status)
+                || (status != Some(libc::EINPROGRESS) && !service_loaded(label))
+                || (max_wait != 0 && waited >= max_wait)
+            {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            waited += 1;
+        }
+        if service_loaded(label) {
+            stop(label);
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -174,13 +229,12 @@ pub enum StatusKind {
     List,
 }
 
-/// Raw status output plus the label and domain it came from.
+/// What launchctl says about a loaded service.
 #[derive(Debug, Clone)]
 pub struct Status {
     pub output: String,
     pub kind: StatusKind,
     pub label: String,
-    pub success: bool,
 }
 
 impl Status {
@@ -189,71 +243,45 @@ impl Status {
     }
 }
 
-/// `launchctl print <domain>/<label>`; `None` when not loaded.
-pub fn print(domain: &str, label: &str, sudo: bool) -> Result<Option<PrintInfo>> {
-    let out = run(&["print", &format!("{domain}/{label}")], sudo)?;
-    if !out.status.success() {
-        return Ok(None);
-    }
-    let text = String::from_utf8_lossy(&out.stdout).to_string();
-    if text.trim().is_empty() {
-        return Ok(None);
-    }
-    Ok(Some(parse_status(&text, StatusKind::Print)))
-}
-
 /// `System.launchctl_find_service`: try every domain, then `launchctl list`.
-pub fn find_service(label: &str, sudo: bool) -> Option<Status> {
-    let lc = launchctl_path()?;
-    let _ = lc;
-    for domain in candidate_domain_targets(sudo) {
-        if let Ok(out) = run(&["print", &format!("{domain}/{label}")], sudo)
-            && out.status.success()
-        {
-            let text = String::from_utf8_lossy(&out.stdout).trim_end().to_string();
-            if !text.is_empty() {
-                return Some(Status {
-                    output: text,
-                    kind: StatusKind::Print,
-                    label: label.to_string(),
-                    success: true,
-                });
-            }
-        }
-    }
-    let out = run(&["list", label], sudo).ok()?;
-    let text = String::from_utf8_lossy(&out.stdout).trim_end().to_string();
-    let success = out.status.success() && !text.is_empty();
-    Some(Status {
-        output: text,
-        kind: StatusKind::List,
-        label: label.to_string(),
-        success,
-    })
+/// `None` when nothing knows the label.
+pub fn find_service(label: &str) -> Option<Status> {
+    launchctl_path()?;
+    let query = |args: &[&str], kind: StatusKind| {
+        let out = run(args).ok().filter(|out| out.status.success())?;
+        let output = String::from_utf8_lossy(&out.stdout).trim_end().to_string();
+        (!output.is_empty()).then(|| Status {
+            output,
+            kind,
+            label: label.to_string(),
+        })
+    };
+    candidate_domain_targets()
+        .iter()
+        .find_map(|domain| query(&["print", &format!("{domain}/{label}")], StatusKind::Print))
+        .or_else(|| query(&["list", label], StatusKind::List))
 }
 
 /// True when any domain knows about `label` (`System.launchctl_service_running?`).
-pub fn service_loaded(label: &str, sudo: bool) -> bool {
-    find_service(label, sudo).is_some_and(|s| s.success)
+pub fn service_loaded(label: &str) -> bool {
+    find_service(label).is_some()
 }
 
 /// Every label `launchctl list` reports for this user (`Cli.running`).
 ///
 /// One process instead of a `launchctl print` per label and domain; callers
 /// re-read it after any change, since it is a snapshot.
-pub fn loaded_labels() -> std::collections::HashSet<String> {
-    let empty = std::collections::HashSet::new();
-    let Ok(output) = run(&["list"], false) else {
-        return empty;
-    };
-    if !output.status.success() {
-        return empty;
+pub fn loaded_labels() -> std::collections::BTreeSet<String> {
+    match run(&["list"]) {
+        Ok(output) if output.status.success() => {
+            parse_list_labels(&String::from_utf8_lossy(&output.stdout))
+        }
+        _ => Default::default(),
     }
-    parse_list_labels(&String::from_utf8_lossy(&output.stdout))
 }
 
 /// Third column of `launchctl list` (`PID\tStatus\tLabel`), header skipped.
-pub fn parse_list_labels(text: &str) -> std::collections::HashSet<String> {
+fn parse_list_labels(text: &str) -> std::collections::BTreeSet<String> {
     text.lines()
         .filter_map(|line| line.split_whitespace().nth(2))
         .filter(|label| *label != "Label")
@@ -431,12 +459,12 @@ mod tests {
 
     #[test]
     fn domain_targets() {
+        // The tests never run as root; which of the two comes first depends
+        // on whether they run over SSH.
         let uid = nix::unistd::getuid().as_raw();
-        assert_eq!(domain_target(true), "system");
-        assert_eq!(domain_target(false), format!("gui/{uid}"));
-        let candidates = candidate_domain_targets(false);
-        assert_eq!(candidates[0], format!("gui/{uid}"));
-        assert!(candidates.contains(&format!("user/{uid}")));
-        assert_eq!(candidate_domain_targets(true), vec!["system".to_string()]);
+        let mut candidates = candidate_domain_targets();
+        assert_eq!(candidates[0], domain_target());
+        candidates.sort();
+        assert_eq!(candidates, [format!("gui/{uid}"), format!("user/{uid}")]);
     }
 }

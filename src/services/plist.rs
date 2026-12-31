@@ -1,4 +1,4 @@
-//! Generate `homebrew.mxcl.<name>.plist` and `homebrew.<name>.service` from
+//! Generate `sh.brew.<name>.plist` and `sh.brew.<name>.service` from
 //! the API `service_args`/`service_run_args` (port of `service.rb#to_plist`
 //! and `#to_systemd_unit`). Placeholders `$HOMEBREW_PREFIX`, `$HOMEBREW_CELLAR`
 //! and `/$HOME` are replaced first.
@@ -17,12 +17,13 @@ use crate::config::Config;
 use crate::error::Result;
 use crate::model::{FormulaEntry, sym};
 
-/// Legacy label prefix. Homebrew still accepts (and looks for) this name and
-/// every keg installed before Homebrew 5 uses it; see `docs/COMPAT.md` 7.
+/// Legacy label prefix, which older kegs and running services still have
+/// (`Service#legacy_plist_name`); see `docs/COMPAT.md` 7.
 pub const PLIST_PREFIX: &str = "homebrew.mxcl.";
-/// Canonical label prefix used by current Homebrew (`Service#canonical_plist_name`).
+/// Prefix of every new label and unit name (`Service#canonical_plist_name`,
+/// `#canonical_service_name`).
 pub const CANONICAL_PREFIX: &str = "sh.brew.";
-/// Prefix of the generated systemd unit name (`Service#legacy_service_name`).
+/// Legacy prefix of the systemd unit name (`Service#legacy_service_name`).
 pub const UNIT_PREFIX: &str = "homebrew.";
 
 const SESSION_TYPES: [&str; 5] = ["Aqua", "Background", "LoginWindow", "StandardIO", "System"];
@@ -173,17 +174,15 @@ impl Cron {
             && self.weekday.is_none()
     }
 
-    /// The `cron` string as the API stores it (`Minute Hour Day Month Weekday`).
-    pub fn to_api_string(self) -> String {
-        let f = |v: Option<i64>| v.map(|n| n.to_string()).unwrap_or_else(|| "*".into());
-        format!(
-            "{} {} {} {} {}",
-            f(self.minute),
-            f(self.hour),
-            f(self.day),
-            f(self.month),
-            f(self.weekday)
-        )
+    /// The fields in the order of Homebrew's `cron` hash.
+    pub fn fields(self) -> [(&'static str, Option<i64>); 5] {
+        [
+            ("Month", self.month),
+            ("Day", self.day),
+            ("Weekday", self.weekday),
+            ("Hour", self.hour),
+            ("Minute", self.minute),
+        ]
     }
 }
 
@@ -269,9 +268,9 @@ pub struct Socket {
 #[derive(Debug, Clone)]
 pub struct ServiceDef {
     pub name: String,
-    /// launchd label (`homebrew.mxcl.<name>` unless the formula overrides it).
+    /// launchd label (`sh.brew.<name>` unless the formula overrides it).
     pub plist_name: String,
-    /// systemd unit base name (`homebrew.<name>` unless overridden).
+    /// systemd unit base name (`sh.brew.<name>` unless overridden).
     pub service_name: String,
     pub run: Vec<String>,
     pub run_at_load: bool,
@@ -334,8 +333,8 @@ impl ServiceDef {
     pub fn from_formula(cfg: &Config, formula: &FormulaEntry) -> Option<ServiceDef> {
         let mut def = ServiceDef {
             name: formula.name.clone(),
-            plist_name: format!("{PLIST_PREFIX}{}", formula.name),
-            service_name: format!("{UNIT_PREFIX}{}", formula.name),
+            plist_name: format!("{CANONICAL_PREFIX}{}", formula.name),
+            service_name: format!("{CANONICAL_PREFIX}{}", formula.name),
             ..Default::default()
         };
 
@@ -358,7 +357,8 @@ impl ServiceDef {
                 } else {
                     ":macos"
                 };
-                kw.get(key).or_else(|| kw.get(other_os_key(key))).cloned()
+                // A formula may run a service on the other system only.
+                kw.get(key).cloned()
             }
             None => formula.service_run_args.first().cloned(),
         };
@@ -473,10 +473,23 @@ impl ServiceDef {
         out
     }
 
+    /// `Service#effective_environment_variables`: the formula's variables with
+    /// the user's overrides from `services/<name>.env` on top.
+    fn effective_environment(&self, cfg: &Config) -> Vec<(String, String)> {
+        let mut vars = self.environment_variables.clone();
+        for (key, value) in environment_overrides(cfg, &self.name) {
+            match vars.iter_mut().find(|(k, _)| *k == key) {
+                Some((_, old)) => *old = value,
+                None => vars.push((key, value)),
+            }
+        }
+        vars
+    }
+
     /// `Service#manual_command`: what to run by hand instead of the service.
     pub fn manual_command(&self, cfg: &Config) -> String {
         let mut parts: Vec<String> = self
-            .environment_variables
+            .effective_environment(cfg)
             .iter()
             .filter(|(k, _)| k != "PATH")
             .map(|(k, v)| format!("{k}=\"{v}\""))
@@ -538,9 +551,9 @@ impl ServiceDef {
             }
         }
 
-        if !self.environment_variables.is_empty() {
-            let env: BTreeMap<String, PlistValue> = self
-                .environment_variables
+        let environment = self.effective_environment(cfg);
+        if !environment.is_empty() {
+            let env: BTreeMap<String, PlistValue> = environment
                 .iter()
                 .map(|(k, v)| (k.clone(), PlistValue::string(v)))
                 .collect();
@@ -645,8 +658,9 @@ impl ServiceDef {
         if !ka.is_empty() {
             if ka.always == Some(true) || ka.crashed == Some(true) {
                 options.push("Restart=on-failure".into());
-            } else if ka.successful_exit == Some(true) {
-                options.push("Restart=on-success".into());
+            } else if let Some(success) = ka.successful_exit {
+                let policy = if success { "on-success" } else { "on-failure" };
+                options.push(format!("Restart={policy}"));
             }
         }
         if let Some(v) = self.restart_delay {
@@ -669,7 +683,7 @@ impl ServiceDef {
                 options.push(format!("{key}{}", expand_path(cfg, v)));
             }
         }
-        for (k, v) in &self.environment_variables {
+        for (k, v) in self.effective_environment(cfg) {
             options.push(format!("Environment=\"{k}={v}\""));
         }
 
@@ -685,12 +699,14 @@ impl ServiceDef {
     /// Port of `Service#to_systemd_timer`.
     pub fn to_systemd_timer(&self) -> String {
         let mut options: Vec<String> = vec![];
+        let mut also = String::new();
         if self.run_type == RunType::Cron {
             options.push("Persistent=true".into());
         }
         if self.run_type == RunType::Interval
             && let Some(v) = self.interval
         {
+            also = format!("Also={}.service\n", self.service_name);
             options.push(format!("OnUnitActiveSec={v}"));
         }
         if self.run_type == RunType::Cron {
@@ -711,7 +727,7 @@ impl ServiceDef {
         }
         format!(
             "[Unit]\nDescription=Homebrew generated timer for {}\n\n\
-             [Install]\nWantedBy=timers.target\n\n\
+             [Install]\nWantedBy=timers.target\n{also}\n\
              [Timer]\nUnit={}.service\n{}\n",
             self.name,
             self.service_name,
@@ -720,8 +736,60 @@ impl ServiceDef {
     }
 }
 
-fn other_os_key(key: &str) -> &'static str {
-    if key == ":linux" { ":macos" } else { ":linux" }
+/// The user's `services/<name>.env` (`HOMEBREW_USER_CONFIG_HOME`), as `bin/brew`
+/// finds it.
+fn environment_file(cfg: &Config, name: &str) -> PathBuf {
+    let home = match std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
+        Some(xdg) => PathBuf::from(xdg).join("homebrew"),
+        None => cfg.home.join(".homebrew"),
+    };
+    home.join("services").join(format!("{name}.env"))
+}
+
+/// The `KEY=value` lines of the user's env file. Root services and files that
+/// others may write are refused, as the values end up in a service definition.
+fn environment_overrides(cfg: &Config, name: &str) -> Vec<(String, String)> {
+    use std::os::unix::fs::PermissionsExt;
+    let file = environment_file(cfg, name);
+    let Ok(metadata) = std::fs::metadata(&file) else {
+        return vec![];
+    };
+    if !metadata.is_file() {
+        return vec![];
+    }
+    let mode = metadata.permissions().mode();
+    let refusal = if super::launchd::is_root() {
+        Some("user env overrides are not supported for root services.")
+    } else if mode & 0o002 != 0 {
+        Some("file is world-writable.")
+    } else if mode & 0o020 != 0 {
+        Some("file is group-writable.")
+    } else {
+        None
+    };
+    if let Some(refusal) = refusal {
+        crate::output::opoo(&format!("Skipping {}: {refusal}", file.display()));
+        return vec![];
+    }
+    let Ok(text) = std::fs::read_to_string(&file) else {
+        return vec![];
+    };
+    text.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .filter_map(|line| match line.split_once('=') {
+            Some((key, value)) if !key.trim().is_empty() => {
+                Some((key.trim().to_string(), value.trim().to_string()))
+            }
+            _ => {
+                crate::output::opoo(&format!(
+                    "Skipping invalid line in {}: {line}",
+                    file.display()
+                ));
+                None
+            }
+        })
+        .collect()
 }
 
 fn weekday_prefix(weekday: Option<i64>) -> String {
@@ -844,40 +912,32 @@ pub fn systemd_quote(s: &str) -> String {
 // public API
 // ---------------------------------------------------------------------------
 
-/// launchd label, default `homebrew.mxcl.<name>`.
+/// launchd label, default `sh.brew.<name>`.
 pub fn plist_label(formula: &FormulaEntry) -> String {
-    formula
-        .service_name_args
-        .first()
-        .and_then(|v| v.get(":macos"))
-        .and_then(Value::as_str)
+    explicit_label(formula)
         .map(str::to_string)
-        .unwrap_or_else(|| format!("{PLIST_PREFIX}{}", formula.name))
+        .unwrap_or_else(|| format!("{CANONICAL_PREFIX}{}", formula.name))
 }
 
-/// Every label Homebrew looks for, in priority order (`Formula#plist_names`).
+/// The label the formula sets with `name macos: "..."`.
+fn explicit_label(formula: &FormulaEntry) -> Option<&str> {
+    formula.service_name_args.first()?.get(":macos")?.as_str()
+}
+
+/// Every label Homebrew looks for, in priority order (`Service#plist_names`).
 pub fn plist_labels(formula: &FormulaEntry) -> Vec<String> {
-    let mut out = vec![plist_label(formula)];
-    for candidate in [
-        format!("{CANONICAL_PREFIX}{}", formula.name),
-        format!("{PLIST_PREFIX}{}", formula.name),
-    ] {
-        if !out.contains(&candidate) {
-            out.push(candidate);
-        }
+    match explicit_label(formula) {
+        Some(label) => vec![label.to_string()],
+        None => default_labels(&formula.name).to_vec(),
     }
-    out
 }
 
-/// systemd unit base name, default `homebrew.<name>`.
-pub fn unit_name(formula: &FormulaEntry) -> String {
-    formula
-        .service_name_args
-        .first()
-        .and_then(|v| v.get(":linux"))
-        .and_then(Value::as_str)
-        .map(str::to_string)
-        .unwrap_or_else(|| format!("{UNIT_PREFIX}{}", formula.name))
+/// The labels of a service whose formula sets none.
+pub fn default_labels(name: &str) -> [String; 2] {
+    [
+        format!("{CANONICAL_PREFIX}{name}"),
+        format!("{PLIST_PREFIX}{name}"),
+    ]
 }
 
 /// XML plist text, or `None` when the formula has no runnable service.
@@ -919,6 +979,48 @@ pub fn install_service_files(
         std::fs::create_dir_all(&log)?;
     }
     Ok(())
+}
+
+/// Regenerate a keg's plist with the label `label` and the user's environment
+/// overrides. `None` when the file holds something Homebrew does not generate.
+pub fn refresh(cfg: &Config, data: &[u8], name: &str, label: &str) -> Option<Vec<u8>> {
+    let value = plist::Value::from_reader(std::io::Cursor::new(data)).ok()?;
+    let PlistValue::Dict(mut dict) = from_plist(&value)? else {
+        return None;
+    };
+    dict.insert("Label".into(), PlistValue::string(label));
+    let overrides = environment_overrides(cfg, name);
+    if !overrides.is_empty() {
+        let variables = dict
+            .entry("EnvironmentVariables".into())
+            .or_insert_with(|| PlistValue::Dict(BTreeMap::new()));
+        let PlistValue::Dict(variables) = variables else {
+            return None;
+        };
+        variables.extend(
+            overrides
+                .into_iter()
+                .map(|(key, value)| (key, PlistValue::String(value))),
+        );
+    }
+    Some(PlistValue::Dict(dict).to_xml().into_bytes())
+}
+
+fn from_plist(value: &plist::Value) -> Option<PlistValue> {
+    Some(match value {
+        plist::Value::Boolean(b) => PlistValue::Bool(*b),
+        plist::Value::Integer(i) => PlistValue::Integer(i.as_signed()?),
+        plist::Value::String(s) => PlistValue::String(s.clone()),
+        plist::Value::Array(items) => {
+            PlistValue::Array(items.iter().map(from_plist).collect::<Option<_>>()?)
+        }
+        plist::Value::Dictionary(dict) => PlistValue::Dict(
+            dict.iter()
+                .map(|(key, value)| Some((key.clone(), from_plist(value)?)))
+                .collect::<Option<_>>()?,
+        ),
+        _ => return None,
+    })
 }
 
 /// `Cli.install_service_file`: set `UserName` in the plist that is copied to
@@ -992,7 +1094,10 @@ mod tests {
         entry: FormulaEntry,
         expected_plist: String,
         expected_systemd: String,
+        expected_timer: Option<String>,
         expected_label: String,
+        expected_unit: String,
+        expected_command: String,
     }
 
     fn goldens() -> Map<String, Golden> {
@@ -1008,6 +1113,13 @@ mod tests {
             let def = ServiceDef::from_formula(&cfg, &entry)
                 .unwrap_or_else(|| panic!("{name} has a runnable service"));
             assert_eq!(def.plist_name, golden.expected_label, "label for {name}");
+            assert_eq!(def.service_name, golden.expected_unit, "unit for {name}");
+            assert_eq!(def.manual_command(&cfg), golden.expected_command, "{name}");
+            assert_eq!(
+                def.is_timed().then(|| def.to_systemd_timer()),
+                golden.expected_timer,
+                "timer for {name}"
+            );
             pretty_assertions::assert_eq!(
                 def.to_plist(&cfg),
                 golden.expected_plist,
@@ -1061,10 +1173,6 @@ mod tests {
         assert_eq!((c.day, c.month, c.weekday), (None, None, None));
         assert_eq!(parse_cron("0 4 * *"), None);
         assert_eq!(parse_cron("x 4 * * *"), None);
-        assert_eq!(
-            parse_cron("0 4 * * *").unwrap().to_api_string(),
-            "0 4 * * *"
-        );
     }
 
     #[test]
@@ -1142,6 +1250,79 @@ mod tests {
     }
 
     #[test]
+    fn a_service_for_the_other_system_is_none() {
+        // `podman` runs one on Linux only.
+        let entry = FormulaEntry {
+            name: "demo".into(),
+            service_run_kwargs: Some(serde_json::json!({":linux": ["/usr/bin/true"]})),
+            ..Default::default()
+        };
+        let none = ServiceDef::from_formula(&test_config(), &entry).is_none();
+        assert_eq!(none, !cfg!(target_os = "linux"));
+    }
+
+    #[test]
+    fn labels_follow_an_explicit_name() {
+        let mut entry = FormulaEntry {
+            name: "demo".into(),
+            ..Default::default()
+        };
+        assert_eq!(plist_labels(&entry), ["sh.brew.demo", "homebrew.mxcl.demo"]);
+        entry.service_name_args = vec![serde_json::json!({":macos": "org.demo"})];
+        assert_eq!(plist_labels(&entry), ["org.demo"]);
+    }
+
+    /// `Service#effective_environment_variables`.
+    #[test]
+    fn the_users_env_file_overrides_the_formula() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = tempfile::tempdir().unwrap();
+        let cfg = config_with_prefix("/opt/homebrew", &home.path().to_string_lossy());
+        let goldens = goldens();
+        let mut entry = goldens["ollama"].entry.clone();
+        entry.name = "ollama".into();
+        let def = ServiceDef::from_formula(&cfg, &entry).unwrap();
+        let plain = def.to_plist(&cfg);
+
+        let file = environment_file(&cfg, "ollama");
+        if !file.starts_with(home.path()) {
+            return; // `XDG_CONFIG_HOME` is set.
+        }
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(
+            &file,
+            "# mine\n\nOLLAMA_KV_CACHE_TYPE = f16\nNEW=a=b\nbad\n=x\n",
+        )
+        .unwrap();
+        let mode = |mode| {
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        mode(0o644);
+        let changed = def.to_plist(&cfg);
+        for expected in [
+            "<key>OLLAMA_KV_CACHE_TYPE</key>\n\t\t<string>f16</string>",
+            "<key>NEW</key>\n\t\t<string>a=b</string>",
+            "<key>OLLAMA_FLASH_ATTENTION</key>\n\t\t<string>1</string>",
+        ] {
+            assert!(changed.contains(expected), "{changed}");
+        }
+        assert!(
+            def.to_systemd_unit(&cfg)
+                .contains("Environment=\"NEW=a=b\"")
+        );
+        // The same from the plist of a keg, whose label may be the old one.
+        let old = plain.replace("sh.brew.ollama", "homebrew.mxcl.ollama");
+        let fresh = refresh(&cfg, old.as_bytes(), "ollama", "sh.brew.ollama").unwrap();
+        assert_eq!(String::from_utf8(fresh).unwrap(), changed);
+
+        // Anyone else could write these.
+        for unsafe_mode in [0o664, 0o646] {
+            mode(unsafe_mode);
+            assert_eq!(def.to_plist(&cfg), plain, "{unsafe_mode:o}");
+        }
+    }
+
+    #[test]
     fn timer_for_cron_service() {
         let cfg = test_config();
         let goldens = goldens();
@@ -1150,7 +1331,7 @@ mod tests {
         let def = ServiceDef::from_formula(&cfg, &entry).unwrap();
         assert!(def.is_timed());
         let timer = def.to_systemd_timer();
-        assert!(timer.contains("Unit=homebrew.logrotate.service"), "{timer}");
+        assert!(timer.contains("Unit=sh.brew.logrotate.service"), "{timer}");
         assert!(timer.contains("OnCalendar=*-*-* 06:25:00"), "{timer}");
         assert!(timer.contains("Persistent=true"));
     }

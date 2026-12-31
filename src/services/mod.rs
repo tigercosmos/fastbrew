@@ -9,19 +9,21 @@
 pub mod launchd;
 pub mod plist;
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use crate::config::Config;
 use crate::error::{Error, Result};
 use crate::keg::{self, Keg};
+use crate::model::FormulaEntry;
 use crate::output;
+use crate::version::PkgVersion;
 
 /// `brew services`, used verbatim in Homebrew's messages (`Cli.bin`).
 pub const BIN: &str = "brew services";
 
 /// `Homebrew::Services::Cli.sudo_service_user`: the user `--sudo-service-user`
-/// named, which is also what makes an action operate on the system domain.
-/// `None` is the ordinary per-user service.
+/// named, which only root can do.
 pub type SudoUser<'a> = Option<&'a str>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -31,7 +33,6 @@ pub enum ServiceStatus {
     Scheduled,
     Stopped,
     Error(i32),
-    Unknown,
     Other,
 }
 
@@ -44,7 +45,6 @@ impl ServiceStatus {
             ServiceStatus::Scheduled => "scheduled",
             ServiceStatus::Stopped => "stopped",
             ServiceStatus::Error(_) => "error",
-            ServiceStatus::Unknown => "unknown",
             ServiceStatus::Other => "other",
         }
     }
@@ -57,7 +57,7 @@ pub struct ServiceInfo {
     pub status: ServiceStatus,
     pub user: Option<String>,
     /// Plist path in use (`~/Library/LaunchAgents/...` when loaded, else the keg plist).
-    pub file: Option<std::path::PathBuf>,
+    pub file: PathBuf,
     pub loaded: bool,
     pub pid: Option<u32>,
     pub exit_code: Option<i32>,
@@ -69,64 +69,64 @@ pub struct ServiceInfo {
     pub registered: bool,
     /// `path = ...` from `launchctl print`.
     pub loaded_file: Option<String>,
-    /// The plist in the keg that fastbrew would install.
-    pub source_file: std::path::PathBuf,
     pub command: Option<String>,
     pub working_dir: Option<String>,
     pub root_dir: Option<String>,
     pub log_path: Option<String>,
     pub error_log_path: Option<String>,
     pub interval: Option<i64>,
-    pub cron: Option<String>,
+    pub cron: Option<plist::Cron>,
 }
 
 // ---------------------------------------------------------------------------
 // keg discovery
 // ---------------------------------------------------------------------------
 
-/// A service file shipped inside an installed keg.
+/// A formula's service, as the installed keg defines it.
 #[derive(Debug, Clone)]
 pub struct KegService {
     pub name: String,
-    pub keg: Keg,
+    /// The service file in the keg; it is missing for a formula that is not
+    /// installed or has no service.
     pub plist_path: PathBuf,
+    /// The label a new launch gets (`FormulaWrapper#service_name`). An older
+    /// keg's file and a running service may still have the legacy one.
     pub label: String,
-    /// Labels Homebrew probes, newest naming first.
+    /// Labels the service may have, that one first (`#service_names`).
     pub labels: Vec<String>,
     pub timed: bool,
     pub keep_alive: bool,
     pub require_root: bool,
-    pub program_arguments: Vec<String>,
+    /// The definition that comes with a formula of the keg's version.
+    definition: Option<plist::ServiceDef>,
+    pub command: Option<String>,
     pub working_dir: Option<String>,
     pub root_dir: Option<String>,
     pub log_path: Option<String>,
     pub error_log_path: Option<String>,
     pub input_path: Option<String>,
     pub interval: Option<i64>,
-    pub cron: Option<String>,
-    pub user_name: Option<String>,
+    pub cron: Option<plist::Cron>,
 }
 
-fn plist_candidates(name: &str) -> [String; 3] {
-    [
-        format!("{}{name}.plist", plist::PLIST_PREFIX),
-        format!("{}{name}.plist", plist::CANONICAL_PREFIX),
-        format!("{}{name}.plist", plist::UNIT_PREFIX),
-    ]
-}
-
-/// The keg fastbrew reads the service from: the linked one, else the newest.
-fn service_keg(cfg: &Config, name: &str) -> Option<Keg> {
-    keg::linked_keg(cfg, name)
-        .filter(|k| k.name == name)
-        .or_else(|| keg::installed_kegs(cfg, name).pop())
+/// The keg the service is read from and the path it is read through: `opt/<name>`
+/// if it is there, else the newest keg (`Formula#any_installed_prefix`).
+fn service_keg(cfg: &Config, name: &str) -> Option<(Keg, PathBuf)> {
+    let mut kegs = keg::installed_kegs(cfg, name);
+    if let Some(i) = kegs.iter().position(|keg| keg.is_optlinked(cfg)) {
+        return Some((kegs.swap_remove(i), cfg.opt_record(name)));
+    }
+    let keg = kegs.pop()?;
+    let path = keg.path.clone();
+    Some((keg, path))
 }
 
 /// Locate the plist a keg ships, mirroring `Formula#launchd_service_paths` plus
 /// the `source_dir.glob("*.plist")` fallback in `FormulaWrapper`.
 fn keg_plist_path(keg_path: &Path, name: &str) -> Option<PathBuf> {
-    for candidate in plist_candidates(name) {
-        let p = keg_path.join(&candidate);
+    let [canonical, legacy] = plist::default_labels(name);
+    for label in [canonical, legacy, format!("{}{name}", plist::UNIT_PREFIX)] {
+        let p = keg_path.join(format!("{label}.plist"));
         if p.is_file() {
             return Some(p);
         }
@@ -152,90 +152,71 @@ fn is_launchd_job(path: &Path) -> bool {
 
 /// Read the interesting keys out of an installed plist.
 pub fn read_keg_service(cfg: &Config, name: &str) -> Option<KegService> {
-    let keg = service_keg(cfg, name)?;
-    let plist_path = keg_plist_path(&keg.path, name)?;
-    let dict = launchd::read_plist_dictionary(&plist_path);
-    let label = dict
-        .as_ref()
-        .and_then(|d| d.get("Label").and_then(|v| v.as_string()))
-        .map(str::to_string)
-        .unwrap_or_else(|| {
-            plist_path
-                .file_stem()
-                .map(|s| s.to_string_lossy().into_owned())
-                .unwrap_or_else(|| format!("{}{name}", plist::PLIST_PREFIX))
-        });
+    let (_, prefix) = service_keg(cfg, name)?;
+    let plist_path = keg_plist_path(&prefix, name)?;
+    let dict = launchd::read_plist_dictionary(&plist_path).unwrap_or_default();
+    let get_str = |key: &str| Some(dict.get(key)?.as_string()?.to_string());
+    let get_i64 = |key: &str| dict.get(key)?.as_signed_integer();
 
-    let get_str = |key: &str| -> Option<String> {
-        dict.as_ref()?
-            .get(key)
-            .and_then(|v| v.as_string())
-            .map(str::to_string)
-    };
-    let get_i64 =
-        |key: &str| -> Option<i64> { dict.as_ref()?.get(key).and_then(|v| v.as_signed_integer()) };
-    let program_arguments = dict
-        .as_ref()
-        .and_then(|d| d.get("ProgramArguments"))
-        .and_then(|v| v.as_array())
-        .map(|a| {
-            a.iter()
-                .filter_map(|v| v.as_string().map(str::to_string))
-                .collect()
-        })
+    let file_label = get_str("Label")
+        .or_else(|| Some(plist_path.file_stem()?.to_string_lossy().into_owned()))
         .unwrap_or_default();
+    let defaults = plist::default_labels(name);
+    let labels = if defaults.contains(&file_label)
+        || file_label == format!("{}{name}", plist::UNIT_PREFIX)
+    {
+        defaults.to_vec()
+    } else {
+        vec![file_label]
+    };
+
+    let arguments: Vec<&str> = dict
+        .get("ProgramArguments")
+        .and_then(|v| v.as_array())
+        .map(|a| a.iter().filter_map(|v| v.as_string()).collect())
+        .unwrap_or_default();
+    let command = (!arguments.is_empty()).then(|| {
+        let variables = dict
+            .get("EnvironmentVariables")
+            .and_then(|v| v.as_dictionary());
+        let mut words: Vec<String> = variables
+            .into_iter()
+            .flatten()
+            .filter(|(key, _)| *key != "PATH")
+            .map(|(key, value)| format!("{key}=\"{}\"", value.as_string().unwrap_or_default()))
+            .collect();
+        words.extend(arguments.iter().map(|a| crate::shell::sh_quote(a)));
+        words.join(" ")
+    });
     let cron = dict
-        .as_ref()
-        .and_then(|d| d.get("StartCalendarInterval"))
+        .get("StartCalendarInterval")
         .and_then(|v| v.as_dictionary())
         .map(|d| {
-            let f = |k: &str| {
-                d.get(k)
-                    .and_then(|v| v.as_signed_integer())
-                    .map(|n| n.to_string())
-                    .unwrap_or_else(|| "*".to_string())
-            };
-            format!(
-                "{} {} {} {} {}",
-                f("Minute"),
-                f("Hour"),
-                f("Day"),
-                f("Month"),
-                f("Weekday")
-            )
+            let field = |key: &str| d.get(key)?.as_signed_integer();
+            plist::Cron {
+                minute: field("Minute"),
+                hour: field("Hour"),
+                day: field("Day"),
+                month: field("Month"),
+                weekday: field("Weekday"),
+            }
         });
     let interval = get_i64("StartInterval");
     let keep_alive = dict
-        .as_ref()
-        .and_then(|d| d.get("KeepAlive"))
-        .map(|v| match v {
-            ::plist::Value::Boolean(b) => *b,
-            _ => true,
-        })
-        .unwrap_or(false);
-
-    let mut labels = vec![label.clone()];
-    for candidate in [
-        format!("{}{name}", plist::CANONICAL_PREFIX),
-        format!("{}{name}", plist::PLIST_PREFIX),
-    ] {
-        if !labels.contains(&candidate) {
-            labels.push(candidate);
-        }
-    }
+        .get("KeepAlive")
+        .is_some_and(|v| v.as_boolean() != Some(false));
 
     Some(KegService {
         name: name.to_string(),
-        keg,
         plist_path,
-        label,
+        label: labels[0].clone(),
         labels,
         timed: interval.is_some() || cron.is_some(),
         keep_alive,
-        // A root service is one whose plist lives (or belongs) in LaunchDaemons;
-        // the API's `require_root` is not recorded in the plist, so infer nothing.
+        // The plist does not say; `with_formula` knows.
         require_root: false,
-        program_arguments,
+        definition: None,
+        command,
         working_dir: get_str("WorkingDirectory"),
         root_dir: get_str("RootDirectory"),
         log_path: get_str("StandardOutPath"),
@@ -243,8 +224,55 @@ pub fn read_keg_service(cfg: &Config, name: &str) -> Option<KegService> {
         input_path: get_str("StandardInPath"),
         interval,
         cron,
-        user_name: get_str("UserName"),
     })
+}
+
+/// `FormulaWrapper.new(formula)`: a service that need not be installed, since
+/// one can keep running after its keg is gone.
+pub fn formula_service(cfg: &Config, formula: &FormulaEntry) -> KegService {
+    let name = &formula.name;
+    let mut service = read_keg_service(cfg, name).unwrap_or_else(|| {
+        let labels = plist::plist_labels(formula);
+        KegService {
+            name: name.clone(),
+            plist_path: service_keg(cfg, name)
+                .map_or_else(|| cfg.opt_record(name), |(_, prefix)| prefix)
+                .join(format!("{}.plist", labels[0])),
+            label: labels[0].clone(),
+            labels,
+            timed: false,
+            keep_alive: false,
+            require_root: false,
+            definition: None,
+            command: None,
+            working_dir: None,
+            root_dir: None,
+            log_path: None,
+            error_log_path: None,
+            input_path: None,
+            interval: None,
+            cron: None,
+        }
+    });
+    let Some(definition) = plist::ServiceDef::from_formula(cfg, formula) else {
+        return service;
+    };
+    service.require_root = definition.require_root;
+    // `FormulaWrapper#load_service`: another version's keg goes by what it was
+    // installed with.
+    let current = service_keg(cfg, name)
+        .is_some_and(|(keg, _)| keg.version == PkgVersion::parse(&formula.pkg_version()));
+    if current {
+        service.working_dir.clone_from(&definition.working_dir);
+        service.root_dir.clone_from(&definition.root_dir);
+        service.input_path.clone_from(&definition.input_path);
+        service.log_path.clone_from(&definition.log_path);
+        service
+            .error_log_path
+            .clone_from(&definition.error_log_path);
+        service.definition = Some(definition);
+    }
+    service
 }
 
 /// Every installed formula that ships a service file, sorted by name.
@@ -258,45 +286,57 @@ pub fn installed_services(cfg: &Config) -> Vec<KegService> {
 }
 
 impl KegService {
-    /// `FormulaWrapper#dest`: where `start` installs the plist.
-    pub fn dest(&self, cfg: &Config, sudo: bool) -> PathBuf {
-        launchd::dest_dir(cfg, sudo).join(format!("{}.plist", self.label))
+    /// `FormulaWrapper#destinations`: where `start` puts the service file, and
+    /// where one with the legacy label may be.
+    fn destinations(&self, cfg: &Config) -> Vec<PathBuf> {
+        self.files_in(&launchd::dest_dir(cfg))
     }
 
-    /// The installed service file in use, whichever directory it lives in.
-    fn registered_destination(&self, cfg: &Config) -> Option<PathBuf> {
-        for dir in [launchd::user_path(cfg), launchd::boot_path()] {
-            for label in &self.labels {
-                let p = dir.join(format!("{label}.plist"));
-                if p.exists() {
-                    return Some(p);
-                }
-            }
-        }
-        None
+    fn files_in(&self, dir: &Path) -> Vec<PathBuf> {
+        self.labels
+            .iter()
+            .map(|label| dir.join(format!("{label}.plist")))
+            .collect()
+    }
+
+    fn file_present_in(&self, dir: &Path) -> bool {
+        self.files_in(dir).iter().any(|p| p.exists())
+    }
+
+    /// `FormulaWrapper#service_file_present?`.
+    fn file_present(&self, cfg: &Config) -> bool {
+        self.file_present_in(&launchd::boot_path())
+            || self.file_present_in(&launchd::user_path(cfg))
+    }
+
+    /// `FormulaWrapper#registered_destination`.
+    fn registered_destination(&self, cfg: &Config, active: &str) -> PathBuf {
+        let mut files = self.destinations(cfg);
+        files.insert(0, launchd::dest_dir(cfg).join(format!("{active}.plist")));
+        files
+            .iter()
+            .find(|p| p.exists())
+            .unwrap_or(&files[1])
+            .clone()
     }
 
     /// `FormulaWrapper#owner`.
-    fn owner(&self, cfg: &Config) -> Option<String> {
-        let registered = self.registered_destination(cfg)?;
-        if let Some(user) = launchd::read_plist_string(&registered, "UserName") {
-            return Some(user);
-        }
-        let dir = registered.parent()?;
-        if dir == launchd::boot_path() {
-            return Some("root".to_string());
-        }
-        if dir == launchd::user_path(cfg) {
+    fn owner(&self, cfg: &Config, registered: &Path) -> Option<String> {
+        if registered.exists() {
+            if let Some(user) = launchd::read_plist_string(registered, "UserName") {
+                return Some(user);
+            }
+            if registered.starts_with(launchd::boot_path()) {
+                return Some("root".to_string());
+            }
             return launchd::current_user();
         }
-        None
-    }
-
-    /// The installed service file lives in `/Library/LaunchDaemons`.
-    fn is_root_service(&self, cfg: &Config) -> bool {
-        self.registered_destination(cfg)
-            .and_then(|p| p.parent().map(Path::to_path_buf))
-            .is_some_and(|dir| dir == launchd::boot_path())
+        if self.file_present_in(&launchd::boot_path()) {
+            return Some("root".to_string());
+        }
+        self.file_present_in(&launchd::user_path(cfg))
+            .then(launchd::current_user)
+            .flatten()
     }
 
     fn path_dirs(&self, cfg: &Config) -> Vec<PathBuf> {
@@ -308,114 +348,144 @@ impl KegService {
             error_log_path: self.error_log_path.clone(),
             ..Default::default()
         };
-        def.path_dirs(cfg)
+        self.definition.as_ref().unwrap_or(&def).path_dirs(cfg)
     }
 
-    /// Build the `ServiceInfo` Homebrew's `to_hash` produces, probing launchd
-    /// for every candidate label.
+    /// `FormulaWrapper#launchctl_service_names`: the labels to look for, which
+    /// include whatever the service files in place really contain.
+    fn known_labels(&self, cfg: &Config) -> Vec<String> {
+        let mut labels = self.labels.clone();
+        let files = [self.plist_path.clone()];
+        for file in files.iter().chain(&self.destinations(cfg)) {
+            if let Some(label) = launchd::read_plist_label(file)
+                && !labels.contains(&label)
+            {
+                labels.push(label);
+            }
+        }
+        labels
+    }
+
+    /// `FormulaWrapper#loaded_service_names`.
+    fn loaded_labels(&self, cfg: &Config) -> Vec<String> {
+        let mut labels = self.known_labels(cfg);
+        labels.retain(|label| launchd::service_loaded(label));
+        labels
+    }
+
+    /// `FormulaWrapper#service_contents`: what the service file should hold
+    /// now, with today's label and the user's environment overrides.
+    fn contents(&self, cfg: &Config) -> Result<Vec<u8>> {
+        if let Some(definition) = &self.definition {
+            return Ok(definition.to_plist(cfg).into_bytes());
+        }
+        let data = std::fs::read(&self.plist_path)?;
+        if !self.is_generated() {
+            return Ok(data);
+        }
+        Ok(plist::refresh(cfg, &data, &self.name, &self.label).unwrap_or(data))
+    }
+
+    /// `FormulaWrapper#service_file_generated?`: Homebrew wrote the file, as
+    /// opposed to the package shipping it.
+    fn is_generated(&self) -> bool {
+        self.definition.is_some() || self.labels.len() > 1
+    }
+
+    /// What launchd says about the service, if any of its labels is loaded:
+    /// the first one, unless a later one has a process
+    /// (`FormulaWrapper#status_output_success_type`).
+    ///
+    /// `loaded` is the label set from [`launchd::loaded_labels`], which saves
+    /// the probes for services it does not have. Root services are not in a
+    /// user's `launchctl list`, so one with a plist in `/Library/LaunchDaemons`
+    /// is probed anyway.
+    fn status(
+        &self,
+        cfg: &Config,
+        loaded: Option<&BTreeSet<String>>,
+    ) -> Option<(launchd::Status, launchd::PrintInfo)> {
+        let mut probe = self.known_labels(cfg);
+        if let Some(loaded) = loaded
+            && !self.file_present_in(&launchd::boot_path())
+        {
+            probe.retain(|label| loaded.contains(label));
+        }
+        let mut status = None;
+        for label in probe {
+            let Some(found) = launchd::find_service(&label) else {
+                continue;
+            };
+            let parsed = found.info();
+            if parsed.pid.is_some_and(|pid| pid > 0) {
+                return Some((found, parsed));
+            }
+            status = status.or(Some((found, parsed)));
+        }
+        status
+    }
+
+    /// The label that has a process (`#pid?` and `#active_service_name`).
+    fn running_label(&self, cfg: &Config) -> Option<String> {
+        self.status(cfg, None)
+            .filter(|(_, info)| info.pid.is_some_and(|pid| pid > 0))
+            .map(|(status, _)| status.label)
+    }
+
+    /// Homebrew's `to_hash`.
     pub fn info(&self, cfg: &Config) -> ServiceInfo {
         self.info_with(cfg, None)
     }
 
-    /// `info`, but skipping the per-label `launchctl print` probes for services
-    /// that a single `launchctl list` already showed are not loaded.
-    ///
-    /// `loaded` is the label set from `launchd::loaded_labels`. Root services
-    /// are not in a user's `launchctl list`, so a plist in `/Library/LaunchDaemons`
-    /// is still probed the slow way.
-    pub fn info_with(
-        &self,
-        cfg: &Config,
-        loaded: Option<&std::collections::HashSet<String>>,
-    ) -> ServiceInfo {
-        let probe: Vec<&String> = match loaded {
-            None => self.labels.iter().collect(),
-            Some(known) => {
-                let hits: Vec<&String> =
-                    self.labels.iter().filter(|l| known.contains(*l)).collect();
-                if hits.is_empty() && self.is_root_service(cfg) {
-                    self.labels.iter().collect()
-                } else {
-                    hits
-                }
-            }
+    fn info_with(&self, cfg: &Config, loaded: Option<&BTreeSet<String>>) -> ServiceInfo {
+        let status = self.status(cfg, loaded);
+        let loaded = status.is_some();
+        let (label, parsed) = match status {
+            Some((status, parsed)) => (status.label, parsed),
+            None => (self.label.clone(), Default::default()),
         };
-        let status = probe
-            .into_iter()
-            .find_map(|label| launchd::find_service(label, false).filter(|s| s.success));
-        let parsed = status.as_ref().map(|s| s.info());
-        let pid = parsed.as_ref().and_then(|p| p.pid).filter(|p| *p > 0);
-        let running = pid.is_some();
-        let loaded = status.as_ref().is_some_and(|s| s.success);
-        let exit_code = parsed.as_ref().and_then(|p| p.last_exit_code);
-        let output_blank = status.as_ref().is_none_or(|s| s.output.trim().is_empty());
-
-        let state = if running {
-            ServiceStatus::Started
-        } else if !loaded {
-            ServiceStatus::None
-        } else if exit_code == Some(0) {
-            if self.timed {
-                ServiceStatus::Scheduled
-            } else {
-                ServiceStatus::Stopped
-            }
-        } else if let Some(code) = exit_code.filter(|c| *c != 0) {
-            ServiceStatus::Error(code)
-        } else if output_blank {
-            ServiceStatus::Unknown
-        } else {
-            ServiceStatus::Other
+        let running = parsed.pid.is_some_and(|pid| pid > 0);
+        let exit_code = parsed.last_exit_code;
+        let state = match exit_code {
+            _ if running => ServiceStatus::Started,
+            _ if !loaded => ServiceStatus::None,
+            Some(0) if self.timed => ServiceStatus::Scheduled,
+            Some(0) => ServiceStatus::Stopped,
+            Some(code) => ServiceStatus::Error(code),
+            None => ServiceStatus::Other,
         };
 
-        let registered = self.registered_destination(cfg);
-        let file = registered
-            .clone()
-            .unwrap_or_else(|| self.plist_path.clone());
-
+        let registered = self.file_present(cfg);
+        let destination = self.registered_destination(cfg, &label);
         ServiceInfo {
             name: self.name.clone(),
-            label: status
-                .as_ref()
-                .map(|s| s.label.clone())
-                .unwrap_or_else(|| self.label.clone()),
+            label,
             status: state,
-            user: self.owner(cfg),
-            file: Some(file),
+            user: self.owner(cfg, &destination),
+            file: if registered {
+                destination
+            } else {
+                self.plist_path.clone()
+            },
             loaded,
-            pid,
+            pid: parsed.pid,
             exit_code,
             running,
             schedulable: self.timed,
-            registered: registered.is_some(),
-            loaded_file: parsed.and_then(|p| p.path),
-            source_file: self.plist_path.clone(),
-            command: (!self.program_arguments.is_empty())
-                .then(|| shell_join(&self.program_arguments)),
+            registered,
+            loaded_file: parsed.path,
+            command: match &self.definition {
+                Some(definition) => Some(definition.manual_command(cfg)),
+                None => self.command.clone(),
+            },
             working_dir: self.working_dir.clone(),
             root_dir: self.root_dir.clone(),
             log_path: self.log_path.clone(),
             error_log_path: self.error_log_path.clone(),
             interval: self.interval,
-            cron: self.cron.clone(),
+            cron: self.cron,
         }
     }
-}
-
-fn shell_join(args: &[String]) -> String {
-    args.iter()
-        .map(|a| {
-            if !a.is_empty()
-                && a.bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"_-.,:/@+=".contains(&b))
-            {
-                a.clone()
-            } else {
-                format!("'{}'", a.replace('\'', r"'\''"))
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
 }
 
 // ---------------------------------------------------------------------------
@@ -427,349 +497,288 @@ fn shell_join(args: &[String]) -> String {
 /// One `launchctl list` tells us which labels are loaded at all, so the
 /// per-label `launchctl print` probes only run for services that are.
 pub fn list(cfg: &Config) -> Result<Vec<ServiceInfo>> {
-    let services = installed_services(cfg);
-    if services.is_empty() {
-        return Ok(vec![]);
-    }
-    let loaded = launchd::loaded_labels();
-    Ok(services
-        .iter()
-        .map(|s| s.info_with(cfg, Some(&loaded)))
-        .collect())
-}
-
-fn find(cfg: &Config, name: &str) -> Result<KegService> {
-    if let Some(svc) = read_keg_service(cfg, name) {
-        return Ok(svc);
-    }
-    if keg::installed_kegs(cfg, name).is_empty() {
-        return Err(Error::user(format!("Formula `{name}` is not installed.")));
-    }
-    Err(Error::user(format!(
-        "Formula `{name}` has not implemented #plist, #service or provided a locatable service file."
-    )))
+    Ok(available_services(cfg, None, false))
 }
 
 /// `Cli.report_service_running_or_loaded?`: true when there is nothing to do.
 fn report_running_or_loaded(cfg: &Config, svc: &KegService, running_status: &str) -> bool {
-    let info = svc.info(cfg);
-    let loaded_name = if info.running {
-        Some(info.label.clone())
-    } else if info.loaded {
-        Some(info.label.clone()).filter(|l| *l != svc.label)
+    let name = &svc.name;
+    let running = svc.running_label(cfg);
+    let status = if running.is_some() {
+        running_status
     } else {
-        None
+        "loaded"
     };
-
-    if let Some(loaded) = loaded_name.filter(|l| *l != svc.label) {
-        let status = if info.running {
-            running_status
-        } else {
-            "loaded"
-        };
-        println!(
-            "Service `{}` already {status} (label: {loaded}), use `{BIN} restart {}` to restart.",
-            svc.name, svc.name
-        );
-        return true;
+    let is_running = running.is_some();
+    let other_label = match running {
+        Some(label) => Some(label).filter(|label| *label != svc.label),
+        None => svc
+            .loaded_labels(cfg)
+            .into_iter()
+            .find(|label| *label != svc.label),
+    };
+    match other_label {
+        Some(label) if svc.is_generated() && svc.labels.contains(&label) => println!(
+            "Service `{name}` is already loaded as `{label}`; a service label migration is \
+             pending. Use `{BIN} restart {name}` to migrate to `{}`.",
+            svc.label
+        ),
+        Some(label) => println!(
+            "Service `{name}` already {status} (label: {label}), use `{BIN} restart {name}` to restart."
+        ),
+        None if is_running => {
+            println!("Service `{name}` already {status}, use `{BIN} restart {name}` to restart.")
+        }
+        None => return false,
     }
-    if info.running {
-        println!(
-            "Service `{}` already {running_status}, use `{BIN} restart {}` to restart.",
-            svc.name, svc.name
-        );
-        return true;
-    }
-    false
+    true
 }
 
-/// `Cli.install_service_file`: copy the keg's plist to its destination,
-/// rewriting `UserName` when `--sudo-service-user` named one.
-fn copy_service_file(
-    src: &Path,
-    dest: &Path,
-    service_name: &str,
+/// `Cli.remove_service_files`.
+fn remove_service_files(cfg: &Config, svc: &KegService) -> Result<()> {
+    for file in svc.destinations(cfg) {
+        if file.exists() {
+            std::fs::remove_file(&file)?;
+        }
+    }
+    Ok(())
+}
+
+/// The keg must have something to load, or `start` and `run` cannot go on.
+fn require_service_file(cfg: &Config, svc: &KegService) -> Result<()> {
+    let name = &svc.name;
+    if keg::installed_kegs(cfg, name).is_empty() {
+        return Err(Error::user(format!("Formula `{name}` is not installed.")));
+    }
+    if !svc.plist_path.is_file() {
+        return Err(Error::user(format!(
+            "Invalid usage: Formula `{name}` has not implemented #plist, #service or provided a locatable service file."
+        )));
+    }
+    Ok(())
+}
+
+/// `Cli.install_service_file`: write the plist to its destination, replacing
+/// one with the legacy label, and set `UserName` when `--sudo-service-user`
+/// gave one.
+fn install_service_file(
+    cfg: &Config,
+    svc: &KegService,
     sudo_user: SudoUser<'_>,
-) -> Result<()> {
+) -> Result<PathBuf> {
     use std::os::unix::fs::PermissionsExt;
-    let sudo = sudo_user.is_some();
-    let mut data = std::fs::read(src)?;
+    let mut data = svc.contents(cfg)?;
     if let Some(user) = sudo_user {
-        output::ohai(&format!("Setting username in {service_name} to: {user}"));
+        output::ohai(&format!("Setting username in {} to: {user}", svc.label));
         let text = String::from_utf8_lossy(&data).into_owned();
         data = plist::set_plist_user(&text, user).into_bytes();
     }
+    remove_service_files(cfg, svc)?;
+    let dir = launchd::dest_dir(cfg);
+    std::fs::create_dir_all(&dir)?;
+    let dest = dir.join(format!("{}.plist", svc.label));
+    keg::atomic_write(&dest, &data)?;
+    std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o644))?;
+    Ok(dest)
+}
 
-    if sudo && !launchd::is_root() {
-        // The destination is only writable by root, so the rewritten file goes
-        // through a temporary copy `cp` can read.
-        let dir = dest.parent().unwrap_or(Path::new("/"));
-        let staged = std::env::temp_dir().join(format!("fastbrew-{service_name}.plist"));
-        keg::atomic_write(&staged, &data)?;
-        std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o644))?;
-        let result = (|| {
-            run_sudo(&["/bin/mkdir", "-p", &dir.to_string_lossy()])?;
-            run_sudo(&[
-                "/bin/cp",
-                &staged.to_string_lossy(),
-                &dest.to_string_lossy(),
-            ])?;
-            run_sudo(&["/bin/chmod", "644", &dest.to_string_lossy()])
-        })();
-        let _ = std::fs::remove_file(&staged);
-        return result;
+/// The checks and directories `Cli.service_load` starts with.
+fn prepare_load(
+    cfg: &Config,
+    svc: &KegService,
+    function: &str,
+    sudo_user: SudoUser<'_>,
+) -> Result<()> {
+    let name = &svc.name;
+    if launchd::is_root() && !svc.require_root && sudo_user.is_none() {
+        output::opoo(&format!(
+            "`{name}` must be run as non-root to start at user login.\n\
+             The service will run as root unless configured otherwise."
+        ));
+    } else if !launchd::is_root() && svc.require_root {
+        output::opoo(&format!(
+            "`{name}` must be run as root to start at system startup."
+        ));
     }
-    if let Some(dir) = dest.parent() {
+    if let Some(user) = sudo_user
+        && !launchd::user_exists(user)
+    {
+        return Err(Error::user(format!(
+            "Cannot {function} `{name}` as `{user}` is not a user!"
+        )));
+    }
+    for dir in svc.path_dirs(cfg) {
         std::fs::create_dir_all(dir)?;
     }
-    keg::atomic_write(dest, &data)?;
-    std::fs::set_permissions(dest, std::fs::Permissions::from_mode(0o644))?;
     Ok(())
 }
 
-fn run_sudo(argv: &[&str]) -> Result<()> {
-    let status = std::process::Command::new("/usr/bin/sudo")
-        .arg("--")
-        .args(argv)
-        .status()
-        .map_err(|e| Error::user(format!("Failed to run sudo: {e}")))?;
-    if status.success() {
+/// `start`: load the service and have it load again at login (or boot).
+pub fn start(cfg: &Config, svc: &KegService, sudo_user: SudoUser<'_>) -> Result<()> {
+    if report_running_or_loaded(cfg, svc, "started") {
         return Ok(());
     }
-    Err(Error::user(format!(
-        "Failure while executing; `sudo {}` exited with {}.",
-        argv.join(" "),
-        status.code().unwrap_or(-1)
-    )))
-}
-
-fn remove_service_files(cfg: &Config, svc: &KegService, sudo: bool) {
-    for dir in [launchd::user_path(cfg), launchd::boot_path()] {
-        for label in &svc.labels {
-            let file = dir.join(format!("{label}.plist"));
-            if !file.exists() {
-                continue;
-            }
-            if std::fs::remove_file(&file).is_err() && sudo && !launchd::is_root() {
-                let _ = run_sudo(&["/bin/rm", "-f", &file.to_string_lossy()]);
-            }
-        }
+    require_service_file(cfg, svc)?;
+    let dest = install_service_file(cfg, svc, sudo_user)?;
+    if cfg.verbose {
+        output::ohai(&format!("Generated service file for {}:", svc.name));
+        let text = std::fs::read(&dest)?;
+        let text = String::from_utf8_lossy(&text).replace('\n', "\n   ");
+        println!("   {text}\n");
     }
-}
+    prepare_load(cfg, svc, "start", sudo_user)?;
 
-pub fn start(cfg: &Config, name: &str, sudo_user: SudoUser<'_>) -> Result<()> {
-    let sudo = sudo_user.is_some();
-    let svc = find(cfg, name)?;
-    if report_running_or_loaded(cfg, &svc, "started") {
-        return Ok(());
-    }
-
-    for dir in svc.path_dirs(cfg) {
-        let _ = std::fs::create_dir_all(dir);
-    }
-
-    // `install_service_file`: replace any stale copies, then install ours 0644.
-    remove_service_files(cfg, &svc, sudo);
-    let dest = svc.dest(cfg, sudo);
-    copy_service_file(&svc.plist_path, &dest, &svc.label, sudo_user)?;
-
-    let domain = launchd::domain_target(sudo || launchd::is_root());
-    launchd::enable(&domain, &svc.label, sudo)?;
-    launchd::bootstrap(&domain, &dest, sudo)?;
+    let label = launchd::read_plist_label(&dest).unwrap_or_else(|| svc.label.clone());
+    let domain = launchd::domain_target();
+    launchd::enable(&domain, &label)?;
+    launchd::bootstrap(&domain, &dest)?;
     output::ohai(&format!(
-        "Successfully started `{}` (label: {})",
-        svc.name, svc.label
+        "Successfully started `{}` (label: {label})",
+        svc.name
     ));
     Ok(())
 }
 
-/// `run`: bootstrap without enabling at login.
-pub fn run(cfg: &Config, name: &str, sudo_user: SudoUser<'_>) -> Result<()> {
-    let sudo = sudo_user.is_some();
-    let svc = find(cfg, name)?;
-    if report_running_or_loaded(cfg, &svc, "running") {
+/// `run`: load the service until the user logs out.
+pub fn run(cfg: &Config, svc: &KegService, sudo_user: SudoUser<'_>) -> Result<()> {
+    let name = &svc.name;
+    if report_running_or_loaded(cfg, svc, "running") {
         return Ok(());
     }
     if launchd::is_root() {
-        println!(
-            "Service `{}` cannot be run (but can be started) as root.",
-            svc.name
-        );
+        println!("Service `{name}` cannot be run as root.");
+        println!("Run it as your own user or use `{BIN} start {name}`.");
         return Ok(());
     }
-    for dir in svc.path_dirs(cfg) {
-        let _ = std::fs::create_dir_all(dir);
+    require_service_file(cfg, svc)?;
+    prepare_load(cfg, svc, "run", sudo_user)?;
+
+    // launchd reads the file while it loads it, so one that differs from the
+    // keg's only has to last that long.
+    let contents = svc.contents(cfg)?;
+    let mut file = svc.plist_path.clone();
+    let mut temporary = None;
+    if contents != std::fs::read(&file)? {
+        let staged = tempfile::Builder::new()
+            .prefix(&svc.label)
+            .suffix(".plist")
+            .tempfile()?;
+        std::fs::write(staged.path(), &contents)?;
+        file = staged.path().to_path_buf();
+        temporary = Some(staged);
     }
-    let domain = launchd::domain_target(sudo);
-    launchd::bootstrap(&domain, &svc.plist_path, sudo)?;
-    output::ohai(&format!(
-        "Successfully ran `{}` (label: {})",
-        svc.name, svc.label
-    ));
+    let label = launchd::read_plist_label(&file).unwrap_or_else(|| svc.label.clone());
+    launchd::bootstrap(&launchd::domain_target(), &file)?;
+    drop(temporary);
+    output::ohai(&format!("Successfully ran `{name}` (label: {label})"));
     Ok(())
 }
 
-pub fn stop(cfg: &Config, name: &str, sudo_user: SudoUser<'_>) -> Result<()> {
-    let sudo = sudo_user.is_some();
-    let svc = find(cfg, name)?;
-    let info = svc.info(cfg);
+/// `stop`, whose `--max-wait` defaults to a minute.
+pub fn stop(cfg: &Config, svc: &KegService, _: SudoUser<'_>) -> Result<()> {
+    stop_service(cfg, svc, 60)
+}
 
-    if !info.loaded && !info.running {
-        remove_service_files(cfg, &svc, sudo);
-        if info.registered {
-            let owner = info.user.unwrap_or_else(|| "root".to_string());
+/// `Cli.stop_service`.
+fn stop_service(cfg: &Config, svc: &KegService, max_wait: u64) -> Result<()> {
+    let name = &svc.name;
+    let labels = svc.loaded_labels(cfg);
+    if labels.is_empty() {
+        remove_service_files(cfg, svc)?;
+        if svc.file_present(cfg) {
+            let owner = svc.info(cfg).user.unwrap_or_default();
+            let sudo = if launchd::is_root() { "" } else { "sudo " };
             return Err(Error::user(format!(
-                "Service `{}` is started as `{owner}`. Try:\n  {}{BIN} stop {}\n",
-                svc.name,
-                if launchd::is_root() { "" } else { "sudo " },
-                svc.name
+                "Service `{name}` is started as `{owner}`. Try:\n  {sudo}{BIN} stop {name}"
             )));
         }
-        let domain = launchd::domain_target(sudo || launchd::is_root());
-        if let Some(stopped) = svc
+        let domain = launchd::domain_target();
+        match svc
             .labels
             .iter()
-            .find(|l| launchd::try_bootout(&domain, l, sudo))
+            .find(|label| launchd::try_bootout(&domain, label))
         {
-            output::ohai(&format!(
-                "Successfully stopped `{}` (label: {stopped})",
-                svc.name
-            ));
-        } else {
-            output::opoo(&format!("Service `{}` is not started.", svc.name));
+            Some(label) => {
+                output::ohai(&format!("Successfully stopped `{name}` (label: {label})"));
+            }
+            None => output::opoo(&format!("Service `{name}` is not started.")),
         }
         return Ok(());
     }
 
-    println!("Stopping `{}`... (might take a while)", svc.name);
-    let labels: Vec<String> = if info.loaded {
-        vec![info.label.clone()]
-    } else {
-        svc.labels.clone()
-    };
+    println!("Stopping `{name}`... (might take a while)");
     for label in &labels {
-        for domain in launchd::candidate_domain_targets(sudo || launchd::is_root()) {
-            if !launchd::service_loaded(label, sudo) {
-                break;
-            }
-            launchd::try_bootout(&domain, label, sudo);
-            if launchd::service_loaded(label, sudo) {
-                launchd::stop(label, sudo);
-            }
-        }
+        launchd::bootout_and_wait(label, max_wait);
     }
-
-    let still_loaded = labels.iter().any(|l| launchd::service_loaded(l, sudo));
-    if !still_loaded {
-        remove_service_files(cfg, &svc, sudo);
-        output::ohai(&format!(
-            "Successfully stopped `{}` (label: {})",
-            svc.name,
-            labels.join(", ")
-        ));
+    let joined = labels.join(", ");
+    if labels.iter().any(|label| launchd::service_loaded(label)) {
+        output::opoo(&format!("Unable to stop `{name}` (label: {joined})"));
     } else {
-        output::opoo(&format!(
-            "Unable to stop `{}` (label: {})",
-            svc.name,
-            labels.join(", ")
-        ));
+        remove_service_files(cfg, svc)?;
+        output::ohai(&format!("Successfully stopped `{name}` (label: {joined})"));
     }
     Ok(())
 }
 
-pub fn restart(cfg: &Config, name: &str, sudo_user: SudoUser<'_>) -> Result<()> {
-    let svc = find(cfg, name)?;
-    let info = svc.info(cfg);
-    // `restart.rb`: a loaded-but-unregistered service was `run`, so re-`run` it.
-    let rerun = info.loaded && !info.registered;
-    if info.loaded {
-        stop(cfg, name, sudo_user)?;
+/// `restart`: stop every loaded service first, then start them all.
+pub fn restart(cfg: &Config, services: &[KegService], sudo_user: SudoUser<'_>) -> Result<()> {
+    let mut ran = Vec::new();
+    let mut started = Vec::new();
+    for svc in services {
+        let loaded = !svc.loaded_labels(cfg).is_empty();
+        // A loaded-but-unregistered service was `run`, so it is `run` again.
+        if loaded && !svc.file_present(cfg) {
+            ran.push(svc);
+        } else {
+            started.push(svc);
+        }
+        if loaded {
+            stop_service(cfg, svc, 0)?;
+        }
     }
-    if rerun {
-        run(cfg, name, sudo_user)
-    } else {
-        start(cfg, name, sudo_user)
+    for svc in ran {
+        run(cfg, svc, sudo_user)?;
     }
+    for svc in started {
+        start(cfg, svc, sudo_user)?;
+    }
+    Ok(())
 }
 
-pub fn kill(cfg: &Config, name: &str, sudo_user: SudoUser<'_>) -> Result<()> {
-    let sudo = sudo_user.is_some();
-    let svc = find(cfg, name)?;
-    let info = svc.info(cfg);
-    if !info.running {
-        println!("Service `{}` is not started.", svc.name);
+/// `Cli.kill`: stop the process and leave the service loaded.
+pub fn kill(cfg: &Config, svc: &KegService, _: SudoUser<'_>) -> Result<()> {
+    let name = &svc.name;
+    if svc.running_label(cfg).is_none() {
+        println!("Service `{name}` is not started.");
         return Ok(());
     }
     if svc.keep_alive {
-        println!(
-            "Service `{}` is set to automatically restart and can't be killed.",
-            svc.name
-        );
+        println!("Service `{name}` is set to automatically restart and can't be killed.");
         return Ok(());
     }
-    println!("Killing `{}`... (might take a while)", svc.name);
-    let domain = launchd::domain_target(sudo || launchd::is_root());
-    if launchd::kill(&domain, &info.label, "SIGTERM", sudo).is_err() {
-        launchd::stop(&info.label, sudo);
+    println!("Killing `{name}`... (might take a while)");
+    let labels = svc.loaded_labels(cfg);
+    for label in &labels {
+        launchd::stop(label);
     }
-    let after = svc.info(cfg);
-    if after.running {
-        output::opoo(&format!(
-            "Unable to kill `{}` (label: {})",
-            svc.name, info.label
-        ));
+    let joined = labels.join(", ");
+    if svc.running_label(cfg).is_some() {
+        output::opoo(&format!("Unable to kill `{name}` (label: {joined})"));
     } else {
-        output::ohai(&format!(
-            "Successfully killed `{}` (label: {})",
-            svc.name, info.label
-        ));
+        output::ohai(&format!("Successfully killed `{name}` (label: {joined})"));
     }
     Ok(())
-}
-
-pub fn info(cfg: &Config, name: &str) -> Result<ServiceInfo> {
-    Ok(find(cfg, name)?.info(cfg))
-}
-
-/// `brew services info <formula>` for a formula that ships no service file.
-///
-/// `InfoSubcommand` builds a `FormulaWrapper` around any formula, so a
-/// formula without a service prints every flag as false rather than failing.
-pub fn info_or_default(cfg: &Config, name: &str) -> ServiceInfo {
-    if let Some(svc) = read_keg_service(cfg, name) {
-        return svc.info(cfg);
-    }
-    ServiceInfo {
-        name: name.to_string(),
-        label: format!("{}{name}", plist::CANONICAL_PREFIX),
-        status: ServiceStatus::None,
-        user: None,
-        file: None,
-        loaded: false,
-        pid: None,
-        exit_code: None,
-        running: false,
-        schedulable: false,
-        registered: false,
-        loaded_file: None,
-        source_file: cfg
-            .rack(name)
-            .join(format!("{}{name}.plist", plist::PLIST_PREFIX)),
-        command: None,
-        working_dir: None,
-        root_dir: None,
-        log_path: None,
-        error_log_path: None,
-        interval: None,
-        cron: None,
-    }
 }
 
 /// `Formulae.available_services`: every installed formula with a service,
 /// optionally filtered by whether launchd has it loaded.
 pub fn available_services(cfg: &Config, loaded: Option<bool>, skip_root: bool) -> Vec<ServiceInfo> {
+    let services = installed_services(cfg);
+    if services.is_empty() {
+        return vec![];
+    }
     let known = launchd::loaded_labels();
-    installed_services(cfg)
+    services
         .iter()
         .map(|s| s.info_with(cfg, Some(&known)))
         .filter(|s| loaded.is_none_or(|want| s.loaded == want))
@@ -777,60 +786,85 @@ pub fn available_services(cfg: &Config, loaded: Option<bool>, skip_root: bool) -
         .collect()
 }
 
-/// Remove service files for uninstalled formulae.
-pub fn cleanup(cfg: &Config) -> Result<()> {
-    let mut cleaned = 0usize;
-    let known: Vec<String> = installed_services(cfg)
-        .iter()
-        .flat_map(|s| s.labels.clone())
-        .collect();
+/// The formula name in a label Homebrew gives (`FormulaWrapper.from`).
+fn formula_name(label: &str) -> Option<&str> {
+    [
+        plist::PLIST_PREFIX,
+        plist::CANONICAL_PREFIX,
+        plist::UNIT_PREFIX,
+    ]
+    .iter()
+    .find_map(|prefix| label.strip_prefix(prefix))
+    .filter(|name| {
+        !name.is_empty()
+            && name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "_+-.@".contains(c))
+    })
+}
 
-    for dir in [launchd::dest_dir(cfg, false)] {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
+/// `cleanup`: stop services without a service file, then remove the service
+/// files of services that are not loaded.
+pub fn cleanup(cfg: &Config, formula: &dyn Fn(&str) -> Option<FormulaEntry>) -> Result<()> {
+    let dir = launchd::dest_dir(cfg);
+    let mut cleaned = false;
+
+    // `Cli.kill_orphaned_services`.
+    let mut orphans = Vec::new();
+    for label in launchd::loaded_labels() {
+        let Some(name) = formula_name(&label) else {
             continue;
         };
-        let mut files: Vec<PathBuf> = entries
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| {
-                let Some(base) = p.file_name().and_then(|s| s.to_str()) else {
-                    return false;
-                };
-                (base.starts_with(plist::UNIT_PREFIX) || base.starts_with(plist::CANONICAL_PREFIX))
-                    && (base.ends_with(".plist")
-                        || base.ends_with(".service")
-                        || base.ends_with(".timer"))
-            })
-            .collect();
-        files.sort();
-        for file in files {
-            let label = launchd::read_plist_label(&file).unwrap_or_else(|| {
-                file.file_stem()
-                    .map(|s| s.to_string_lossy().into_owned())
-                    .unwrap_or_default()
-            });
-            if known.contains(&label) {
-                continue;
-            }
-            if launchd::service_loaded(&label, false) {
-                output::opoo(&format!(
-                    "Service {label} not managed by `{BIN}` => skipping"
-                ));
-                continue;
-            }
-            println!("Removing unused service file: {}", file.display());
-            std::fs::remove_file(&file)?;
-            cleaned += 1;
+        let Some(formula) = formula(name) else {
+            output::opoo(&format!(
+                "Service {label} not managed by `{BIN}` => skipping"
+            ));
+            continue;
+        };
+        if !dir.join(format!("{label}.plist")).is_file() {
+            let mut service = formula_service(cfg, &formula);
+            service.label.clone_from(&label);
+            service.labels = vec![label];
+            orphans.push(service);
         }
     }
+    for service in &orphans {
+        kill(cfg, service, None)?;
+        cleaned = true;
+    }
 
-    if cleaned == 0 {
-        let kind = if launchd::is_root() {
-            "root"
-        } else {
-            "user-space"
-        };
-        println!("All {kind} services OK, nothing cleaned...");
+    // `Cli.remove_unused_service_files`.
+    let running = launchd::loaded_labels();
+    let mut files: Vec<PathBuf> = std::fs::read_dir(&dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            let base = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            (base.starts_with(plist::UNIT_PREFIX) || base.starts_with(plist::CANONICAL_PREFIX))
+                && [".plist", ".service", ".timer"]
+                    .iter()
+                    .any(|extension| base.ends_with(extension))
+        })
+        .collect();
+    files.sort();
+    for file in files {
+        let label = launchd::read_plist_label(&file);
+        let stem = file.file_stem().unwrap_or_default().to_string_lossy();
+        if running.contains(label.as_deref().unwrap_or(&stem))
+            || label.is_some_and(|label| launchd::service_loaded(&label))
+        {
+            continue;
+        }
+        println!("Removing unused service file: {}", file.display());
+        std::fs::remove_file(&file)?;
+        cleaned = true;
+    }
+
+    if !cleaned {
+        let kind = if launchd::is_root() { "system" } else { "user" };
+        println!("No unused {kind} services or service files found.");
     }
     Ok(())
 }
@@ -859,7 +893,6 @@ fn status_cell(status: &ServiceStatus) -> String {
         ServiceStatus::None => (DEFAULT, "none"),
         // Homebrew pads `error` with two spaces inside the colour escape.
         ServiceStatus::Error(_) => (RED, "error  "),
-        ServiceStatus::Unknown => (YELLOW, "unknown"),
         ServiceStatus::Other => (YELLOW, "other"),
     };
     format!("{}{text}{}", tty(color), tty(RESET))
@@ -893,10 +926,7 @@ pub fn format_list_table(services: &[ServiceInfo]) -> String {
                 status.push_str(&code.to_string());
             }
             let file = if s.loaded {
-                s.file
-                    .as_ref()
-                    .map(|f| tildify(&f.to_string_lossy()))
-                    .filter(|f| !f.is_empty())
+                Some(tildify(&s.file.to_string_lossy()))
             } else {
                 None
             };
@@ -961,7 +991,7 @@ pub fn list_json(services: &[ServiceInfo]) -> String {
                 "name": s.name,
                 "status": s.status.as_str(),
                 "user": s.user,
-                "file": s.file.as_ref().map(|f| f.to_string_lossy().into_owned()),
+                "file": s.file.to_string_lossy(),
                 "exit_code": s.exit_code,
             })
         })
@@ -1001,12 +1031,7 @@ pub fn format_info(service: &ServiceInfo, verbose: bool) -> String {
     if !verbose {
         return out;
     }
-    let file = service
-        .file
-        .as_ref()
-        .map(|f| f.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    out.push_str(&format!("File: {file} {}\n", b(!file.is_empty())));
+    out.push_str(&format!("File: {} {}\n", service.file.display(), b(true)));
     out.push_str(&format!("Registered at login: {}\n", b(service.registered)));
     if let Some(c) = &service.command {
         out.push_str(&format!("Command: {c}\n"));
@@ -1027,7 +1052,11 @@ pub fn format_info(service: &ServiceInfo, verbose: bool) -> String {
         out.push_str(&format!("Interval: {c}s\n"));
     }
     if let Some(c) = &service.cron {
-        out.push_str(&format!("Cron: {c}\n"));
+        let fields = c.fields().map(|(name, value)| match value {
+            Some(n) => format!("{name}: {n}"),
+            None => format!("{name}: \"*\""),
+        });
+        out.push_str(&format!("Cron: {{{}}}\n", fields.join(", ")));
     }
     out
 }
@@ -1037,7 +1066,7 @@ pub fn info_json(services: &[ServiceInfo]) -> String {
     let rows: Vec<serde_json::Value> = services
         .iter()
         .map(|s| {
-            serde_json::json!({
+            let mut row = serde_json::json!({
                 "name": s.name,
                 "service_name": s.label,
                 "running": s.running,
@@ -1047,17 +1076,30 @@ pub fn info_json(services: &[ServiceInfo]) -> String {
                 "exit_code": s.exit_code,
                 "user": s.user,
                 "status": s.status.as_str(),
-                "file": s.file.as_ref().map(|f| f.to_string_lossy().into_owned()),
+                "file": s.file.to_string_lossy(),
                 "registered": s.registered,
                 "loaded_file": s.loaded_file,
-                "command": s.command,
-                "working_dir": s.working_dir,
-                "root_dir": s.root_dir,
-                "log_path": s.log_path,
-                "error_log_path": s.error_log_path,
-                "interval": s.interval,
-                "cron": s.cron,
-            })
+            });
+            // A formula without a service has none of the rest.
+            if let (Some(command), Some(row)) = (&s.command, row.as_object_mut()) {
+                let cron = s.cron.map(|cron| {
+                    cron.fields()
+                        .into_iter()
+                        .map(|(name, value)| {
+                            let value = value.map_or_else(|| "*".into(), serde_json::Value::from);
+                            (name.to_string(), value)
+                        })
+                        .collect::<serde_json::Map<_, _>>()
+                });
+                row.insert("command".into(), command.as_str().into());
+                row.insert("working_dir".into(), s.working_dir.as_deref().into());
+                row.insert("root_dir".into(), s.root_dir.as_deref().into());
+                row.insert("log_path".into(), s.log_path.as_deref().into());
+                row.insert("error_log_path".into(), s.error_log_path.as_deref().into());
+                row.insert("interval".into(), s.interval.into());
+                row.insert("cron".into(), cron.into());
+            }
+            row
         })
         .collect();
     serde_json::to_string_pretty(&rows).unwrap_or_else(|_| "[]".to_string())
@@ -1113,7 +1155,7 @@ mod tests {
     fn info(name: &str, status: ServiceStatus, user: Option<&str>, file: &str) -> ServiceInfo {
         ServiceInfo {
             name: name.to_string(),
-            label: format!("homebrew.mxcl.{name}"),
+            label: format!("sh.brew.{name}"),
             exit_code: match status {
                 ServiceStatus::Error(c) => Some(c),
                 _ => None,
@@ -1122,12 +1164,11 @@ mod tests {
             running: matches!(status, ServiceStatus::Started),
             status,
             user: user.map(str::to_string),
-            file: Some(PathBuf::from(file)),
+            file: PathBuf::from(file),
             pid: None,
             schedulable: false,
             registered: true,
             loaded_file: None,
-            source_file: PathBuf::from(file),
             command: None,
             working_dir: None,
             root_dir: None,
@@ -1145,13 +1186,13 @@ mod tests {
                 "foo",
                 ServiceStatus::None,
                 None,
-                "/opt/homebrew/Cellar/foo/1.0/homebrew.mxcl.foo.plist",
+                "/opt/homebrew/Cellar/foo/1.0/sh.brew.foo.plist",
             ),
             info(
                 "postgresql@17",
                 ServiceStatus::Started,
                 Some("alice"),
-                "/tmp/sandbox/home/Library/LaunchAgents/homebrew.mxcl.postgresql@17.plist",
+                "/tmp/sandbox/home/Library/LaunchAgents/sh.brew.postgresql@17.plist",
             ),
             info("znc", ServiceStatus::Error(78), Some("root"), "/x.plist"),
         ];
@@ -1166,7 +1207,7 @@ mod tests {
             "{:?}",
             lines[2]
         );
-        assert!(lines[2].ends_with("homebrew.mxcl.postgresql@17.plist"));
+        assert!(lines[2].ends_with("sh.brew.postgresql@17.plist"));
         assert_eq!(lines[3], "znc           error  78       root  /x.plist");
     }
 

@@ -1,7 +1,8 @@
 //! `services` integration tests. They only run inside `scripts/sandbox.sh`.
 //!
-//! Nothing here mutates launchd: `services::list` reads `launchctl print` and
-//! `launchctl list`, which are read-only probes.
+//! Nothing here reaches the real launchd: a sandboxed fastbrew only runs the
+//! stand-in `FASTBREW_LAUNCHCTL` names (`tests/support/launchctl.sh`), and no
+//! `launchctl` at all without it.
 
 use std::path::{Path, PathBuf};
 
@@ -85,8 +86,8 @@ fn generates_service_files_and_lists_them() {
     let keg = install_fake_keg(&cfg, &entry);
 
     // The plist and the systemd unit land in the keg with mode 0644.
-    let plist_path = keg.join("homebrew.mxcl.foo.plist");
-    let unit_path = keg.join("homebrew.foo.service");
+    let plist_path = keg.join("sh.brew.foo.plist");
+    let unit_path = keg.join("sh.brew.foo.service");
     assert!(plist_path.is_file(), "{} missing", plist_path.display());
     assert!(unit_path.is_file(), "{} missing", unit_path.display());
     assert_eq!(mode(&plist_path), 0o644);
@@ -95,7 +96,7 @@ fn generates_service_files_and_lists_them() {
     let plist = std::fs::read_to_string(&plist_path).expect("read plist");
     assert!(plist.starts_with("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"));
     assert!(plist.ends_with("</plist>\n"));
-    assert!(plist.contains("<key>Label</key>\n\t<string>homebrew.mxcl.foo</string>"));
+    assert!(plist.contains("<key>Label</key>\n\t<string>sh.brew.foo</string>"));
     assert!(plist.contains(&format!(
         "<string>{}/opt/foo/bin/foo</string>",
         cfg.prefix.display()
@@ -121,13 +122,13 @@ fn generates_service_files_and_lists_them() {
         .find(|s| s.name == "foo")
         .expect("foo is listed");
     assert_eq!(foo.status, ServiceStatus::None);
-    assert_eq!(foo.label, "homebrew.mxcl.foo");
+    assert_eq!(foo.label, "sh.brew.foo");
     assert!(!foo.loaded);
     assert!(!foo.running);
     assert!(!foo.registered);
     assert_eq!(foo.user, None);
     assert_eq!(foo.pid, None);
-    assert_eq!(foo.file.as_deref(), Some(plist_path.as_path()));
+    assert_eq!(foo.file, plist_path);
     assert!(!foo.schedulable);
 
     // The table matches Homebrew's layout: the status column is 15 wide while
@@ -143,17 +144,6 @@ fn generates_service_files_and_lists_them() {
     assert_eq!(json[0]["user"], serde_json::Value::Null);
     assert_eq!(json[0]["exit_code"], serde_json::Value::Null);
     assert_eq!(json[0]["file"], plist_path.to_string_lossy().as_ref());
-
-    // `services info` reports the same state.
-    let info = services::info(&cfg, "foo").expect("info");
-    assert_eq!(info.status, ServiceStatus::None);
-    let text = strip_ansi(&services::format_info(&info, false));
-    assert!(text.starts_with("foo (homebrew.mxcl.foo)\n"), "{text}");
-    assert!(text.contains("Running: false"), "{text}");
-
-    // An uninstalled formula is a user error, not a panic.
-    let err = services::info(&cfg, "nope").expect_err("nope is not installed");
-    assert_eq!(err.to_string(), "Formula `nope` is not installed.");
 
     std::fs::remove_dir_all(cfg.cellar.join("foo")).expect("cleanup");
 }
@@ -174,9 +164,9 @@ fn cron_service_is_schedulable() {
 
     let keg = install_fake_keg(&cfg, &entry);
     // Timed services also get a systemd timer.
-    assert!(keg.join("homebrew.cronny.timer").is_file());
+    assert!(keg.join("sh.brew.cronny.timer").is_file());
 
-    let plist = std::fs::read_to_string(keg.join("homebrew.mxcl.cronny.plist")).expect("plist");
+    let plist = std::fs::read_to_string(keg.join("sh.brew.cronny.plist")).expect("plist");
     assert!(
         plist.contains("<key>StartCalendarInterval</key>"),
         "{plist}"
@@ -196,7 +186,11 @@ fn cron_service_is_schedulable() {
         .find(|s| s.name == "cronny")
         .expect("cronny is listed");
     assert!(cronny.schedulable);
-    assert_eq!(cronny.cron.as_deref(), Some("25 6 * * *"));
+    let cron = cronny.cron.expect("cron");
+    assert_eq!(
+        (cron.hour, cron.minute, cron.day),
+        (Some(6), Some(25), None)
+    );
     assert_eq!(cronny.status, ServiceStatus::None);
 
     std::fs::remove_dir_all(cfg.cellar.join("cronny")).expect("cleanup");
@@ -230,15 +224,13 @@ fn services_command_prints_the_table_and_json() {
     assert_eq!(json[0]["status"], "none");
     assert_eq!(
         json[0]["file"],
-        keg.join("homebrew.mxcl.foo.plist")
-            .to_string_lossy()
-            .as_ref()
+        keg.join("sh.brew.foo.plist").to_string_lossy().as_ref()
     );
 
     let info = strip_ansi(&sandbox.stdout(&["services", "info", "foo"]));
     assert_eq!(
         info,
-        "foo (homebrew.mxcl.foo)\nRunning: false\nLoaded: false\nSchedulable: false\n"
+        "foo (sh.brew.foo)\nRunning: false\nLoaded: false\nSchedulable: false\n"
     );
     let verbose = strip_ansi(&sandbox.stdout(&["services", "info", "-v", "foo"]));
     assert!(verbose.contains("Registered at login: false"), "{verbose}");
@@ -247,7 +239,7 @@ fn services_command_prints_the_table_and_json() {
     let all = sandbox.stdout(&["services", "info", "--all", "--json"]);
     let all: serde_json::Value = serde_json::from_str(&all).expect("json");
     assert_eq!(all[0]["name"], "foo");
-    assert_eq!(all[0]["service_name"], "homebrew.mxcl.foo");
+    assert_eq!(all[0]["service_name"], "sh.brew.foo");
 
     // `services info` for a formula without a service reports every flag
     // false rather than failing, like `FormulaWrapper#to_hash`.
@@ -263,10 +255,261 @@ fn services_command_prints_the_table_and_json() {
     assert_eq!(out.status.code(), Some(1));
     assert_eq!(
         String::from_utf8_lossy(&out.stderr).trim(),
-        "Error: Formula `jq` has not implemented #plist, #service or provided a locatable service file."
+        "Error: Invalid usage: Formula `jq` has not implemented #plist, #service or provided a locatable service file."
     );
 
     // `cleanup` has nothing to do in a fresh prefix.
     let out = sandbox.stdout(&["services", "cleanup"]);
-    assert_eq!(out.trim(), "All user-space services OK, nothing cleaned...");
+    assert_eq!(
+        out.trim(),
+        "No unused user services or service files found."
+    );
+}
+
+/// A private prefix whose fastbrew talks to `tests/support/launchctl.sh`.
+struct Launchd {
+    sandbox: support::Sandbox,
+    state: PathBuf,
+}
+
+impl Launchd {
+    fn new() -> Option<Launchd> {
+        let sandbox = support::Sandbox::new()?;
+        let state = sandbox.home.join("launchd");
+        std::fs::create_dir_all(state.join("loaded")).expect("mkdir");
+        Some(Launchd { sandbox, state })
+    }
+
+    /// Install a keg of `name` with the service files of the API's formula.
+    fn install(&self, name: &str, version: &str) -> Option<PathBuf> {
+        let entry = support::api_formula(name)?;
+        let cfg = Config::for_test(self.sandbox.prefix.parent().expect("sandbox root"));
+        self.sandbox.add_keg(name, version, true);
+        let keg = cfg.cellar.join(name).join(version);
+        services::plist::install_service_files(&cfg, &entry, &keg).expect("service files");
+        Some(keg)
+    }
+
+    /// Standard output and error of `services ARGS`.
+    fn run(&self, args: &[&str]) -> String {
+        let stub = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support/launchctl.sh");
+        let mut command = self.sandbox.cmd();
+        command
+            .arg("services")
+            .args(args)
+            .env("FASTBREW_LAUNCHCTL", stub)
+            .env("FAKE_LAUNCHD", &self.state);
+        for name in ["SSH_TTY", "SUDO_USER", "XDG_CONFIG_HOME"] {
+            command
+                .env_remove(name)
+                .env_remove(format!("HOMEBREW_{name}"));
+        }
+        let out = command.output().expect("run fastbrew");
+        strip_ansi(&format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        ))
+    }
+
+    fn agent(&self, label: &str) -> PathBuf {
+        let agents = self.sandbox.home.join("Library/LaunchAgents");
+        agents.join(format!("{label}.plist"))
+    }
+
+    fn load(&self, label: &str, pid: u32) {
+        std::fs::write(self.state.join("loaded").join(label), pid.to_string()).expect("load");
+    }
+
+    fn loaded(&self) -> Vec<String> {
+        let entries = std::fs::read_dir(self.state.join("loaded")).expect("loaded");
+        let mut labels: Vec<String> = entries
+            .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+            .collect();
+        labels.sort();
+        labels
+    }
+
+    fn log(&self) -> String {
+        std::fs::read_to_string(self.state.join("log")).unwrap_or_default()
+    }
+}
+
+macro_rules! launchd_or_skip {
+    () => {
+        match Launchd::new() {
+            Some(launchd) => launchd,
+            None => {
+                eprintln!("no cached Homebrew API file available; skipping");
+                return;
+            }
+        }
+    };
+}
+
+#[test]
+fn a_sandboxed_run_without_a_stand_in_leaves_launchd_alone() {
+    let launchd = launchd_or_skip!();
+    if launchd.install("redis", "1.0").is_none() {
+        return;
+    }
+    let out = launchd.sandbox.run(&["services", "start", "redis"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("supported only on macOS or Linux"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn start_restart_and_stop_a_service() {
+    let launchd = launchd_or_skip!();
+    let Some(keg) = launchd.install("redis", "1.0") else {
+        return;
+    };
+    let agent = launchd.agent("sh.brew.redis");
+
+    assert_eq!(
+        launchd.run(&["start", "redis"]),
+        "==> Successfully started `redis` (label: sh.brew.redis)\n"
+    );
+    assert_eq!(mode(&agent), 0o644);
+    assert_eq!(
+        std::fs::read(&agent).expect("agent"),
+        std::fs::read(keg.join("sh.brew.redis.plist")).expect("keg")
+    );
+    assert_eq!(
+        launchd.run(&["start", "redis"]),
+        "Service `redis` already started, use `brew services restart redis` to restart.\n"
+    );
+    let table = launchd.run(&["list"]);
+    assert!(
+        table.contains("started") && table.ends_with("sh.brew.redis.plist\n"),
+        "{table}"
+    );
+    assert_eq!(
+        launchd.run(&["kill", "redis"]),
+        "Service `redis` is set to automatically restart and can't be killed.\n"
+    );
+
+    // One `bootout` finds the service still stopping and has to be repeated.
+    std::fs::write(launchd.state.join("slow"), "").expect("slow");
+    assert_eq!(
+        launchd.run(&["restart", "redis"]),
+        "Stopping `redis`... (might take a while)\n\
+         ==> Successfully stopped `redis` (label: sh.brew.redis)\n\
+         ==> Successfully started `redis` (label: sh.brew.redis)\n"
+    );
+    assert_eq!(launchd.log().matches("bootout").count(), 2);
+
+    launchd.run(&["stop", "redis"]);
+    assert!(!agent.exists());
+    assert!(launchd.loaded().is_empty());
+    assert_eq!(
+        launchd.run(&["stop", "redis"]),
+        "Warning: Service `redis` is not started.\n"
+    );
+}
+
+#[test]
+fn a_service_outlives_its_keg_until_it_is_stopped() {
+    let launchd = launchd_or_skip!();
+    if launchd.install("redis", "1.0").is_none() {
+        return;
+    }
+    launchd.run(&["start", "redis"]);
+    std::fs::remove_dir_all(launchd.sandbox.prefix.join("Cellar/redis")).expect("uninstall");
+    assert_eq!(
+        launchd.run(&["stop", "redis"]),
+        "Stopping `redis`... (might take a while)\n\
+         ==> Successfully stopped `redis` (label: sh.brew.redis)\n"
+    );
+    assert!(launchd.loaded().is_empty());
+    assert!(!launchd.agent("sh.brew.redis").exists());
+}
+
+/// Kegs and services from before the label changed.
+#[test]
+fn restart_moves_a_service_to_the_new_label() {
+    let launchd = launchd_or_skip!();
+    let Some(keg) = launchd.install("redis", "1.0") else {
+        return;
+    };
+    let new = keg.join("sh.brew.redis.plist");
+    let text = std::fs::read_to_string(&new).expect("plist");
+    std::fs::remove_file(&new).expect("remove");
+    let old_text = text.replace("sh.brew.redis", "homebrew.mxcl.redis");
+    std::fs::write(keg.join("homebrew.mxcl.redis.plist"), &old_text).expect("write");
+    let old = launchd.agent("homebrew.mxcl.redis");
+    std::fs::create_dir_all(old.parent().expect("agents")).expect("mkdir");
+    std::fs::write(&old, &old_text).expect("write");
+    launchd.load("homebrew.mxcl.redis", 77);
+
+    assert_eq!(
+        launchd.run(&["start", "redis"]),
+        "Service `redis` is already loaded as `homebrew.mxcl.redis`; a service label \
+         migration is pending. Use `brew services restart redis` to migrate to \
+         `sh.brew.redis`.\n"
+    );
+    launchd.run(&["restart", "redis"]);
+    assert_eq!(launchd.loaded(), ["sh.brew.redis"]);
+    assert!(!old.exists());
+    assert_eq!(
+        std::fs::read_to_string(launchd.agent("sh.brew.redis")).expect("agent"),
+        text
+    );
+
+    // `run` loads a rewritten copy and registers nothing; `restart` runs it again.
+    launchd.run(&["stop", "redis"]);
+    for command in ["run", "restart"] {
+        let out = launchd.run(&[command, "redis"]);
+        assert!(
+            out.ends_with("==> Successfully ran `redis` (label: sh.brew.redis)\n"),
+            "{out}"
+        );
+        assert!(!launchd.agent("sh.brew.redis").exists());
+    }
+    let loaded = std::fs::read_to_string(launchd.state.join("plists/sh.brew.redis"));
+    assert_eq!(loaded.expect("loaded plist"), text);
+}
+
+#[test]
+fn cleanup_stops_orphans_and_removes_unused_files() {
+    let launchd = launchd_or_skip!();
+    if launchd.install("redis", "1.0").is_none() {
+        return;
+    }
+    launchd.run(&["start", "redis"]);
+    launchd.load("homebrew.mxcl.jq", 5);
+    launchd.load("sh.brew.no-such-formula", 6);
+    for file in ["homebrew.old", "sh.brew.xz", "com.example.mine"] {
+        std::fs::write(launchd.agent(file), "junk").expect("write");
+    }
+
+    let out = launchd.run(&["cleanup"]);
+    for expected in [
+        "Killing `jq`... (might take a while)\n\
+         ==> Successfully killed `jq` (label: homebrew.mxcl.jq)\n",
+        "Warning: Service sh.brew.no-such-formula not managed by `brew services` => skipping\n",
+    ] {
+        assert!(out.contains(expected), "{out}");
+    }
+    assert_eq!(out.matches("Removing unused service file: ").count(), 2);
+    assert!(launchd.agent("sh.brew.redis").exists());
+    assert!(launchd.agent("com.example.mine").exists());
+    assert_eq!(launchd.log().matches("stop").count(), 1);
+}
+
+#[test]
+fn a_service_for_startup_warns_when_the_user_starts_it() {
+    let launchd = launchd_or_skip!();
+    if launchd.install("unbound", "1.0").is_none() {
+        return;
+    }
+    let out = launchd.run(&["start", "unbound"]);
+    assert!(
+        out.contains("Warning: `unbound` must be run as root to start at system startup.\n"),
+        "{out}"
+    );
 }

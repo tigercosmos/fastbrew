@@ -116,7 +116,8 @@ fn services_reject_unknown_subcommands_and_missing_names() {
     let out = sandbox.run(&["services", "bogus"]);
     assert_eq!(out.status.code(), Some(1));
     assert!(
-        String::from_utf8_lossy(&out.stderr).contains("Error: Unknown subcommand: bogus"),
+        String::from_utf8_lossy(&out.stderr)
+            .contains("Error: Invalid usage: unknown subcommand: `bogus`"),
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
@@ -126,7 +127,7 @@ fn services_reject_unknown_subcommands_and_missing_names() {
     assert_eq!(out.status.code(), Some(1));
     assert!(
         String::from_utf8_lossy(&out.stderr)
-            .contains("Formula(e) missing, please provide a formula name or use `--all`."),
+            .contains("Error: Invalid usage: Specify a formula name or use `--all`."),
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );

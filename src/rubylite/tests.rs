@@ -260,10 +260,7 @@ fn service_block_drives_plist_generation() {
     let plist = crate::services::plist::to_plist(&cfg, &f.entry)
         .unwrap()
         .expect("hoard has a service");
-    assert!(
-        plist.contains("<string>homebrew.mxcl.hoard</string>"),
-        "{plist}"
-    );
+    assert!(plist.contains("<string>sh.brew.hoard</string>"), "{plist}");
     assert!(plist.contains("<string>/opt/homebrew/opt/hoard/bin/hoard</string>"));
     assert!(plist.contains("<string>/opt/homebrew/etc/hoard.conf</string>"));
     assert!(plist.contains("<key>ProcessType</key>\n\t<string>Background</string>"));

@@ -158,8 +158,8 @@ Order of operations for `fastbrew install a b c`:
 6. Collect the receipt's fields (`docs/COMPAT.md` section 3), merging the manifest's `sh.brew.tab` with install-time fields. Its `time` is taken here, but the file is written in step 13: a keg without a receipt is not an installation, so a keg whose finishing failed is removed and retried instead of being reported installed.
 7. Relocate (`docs/COMPAT.md` section 4). Re-sign modified Mach-O files.
 8. Relativize absolute symlinks pointing into the build prefix if it differs from ours.
-9. `optlink`, then `link` unless keg-only (or `--no-link` semantics of keg-only), recording `var/homebrew/linked/<name>`. Conflicts abort the link (not the install) with Homebrew's message unless `--overwrite` or the path is listed in `link_overwrite_paths`.
-10. Write service files (`homebrew.mxcl.<name>.plist` and `homebrew.<name>.service`) into the keg when `service_run_args` exists.
+9. Unlink the kegs being replaced, `optlink`, then `link` unless keg-only (or `--no-link` semantics of keg-only), recording `var/homebrew/linked/<name>`. Conflicts abort the link (not the install) with Homebrew's message unless `--overwrite` or the path is listed in `link_overwrite_paths`.
+10. Write service files (`sh.brew.<name>.plist` and `sh.brew.<name>.service`) into the keg when `service_run_args` exists.
 11. Install `etc` and `var` seed files into the prefix (`.default` suffix when the destination exists and differs).
 12. Run declarative `post_install_steps` (section 7) unless `--skip-post-install`.
 13. Write the receipt, with `runtime_dependencies` from the final resolved graph. A link that failed in step 9 does not stop the install, so the receipt is written and the keg stays installed.
