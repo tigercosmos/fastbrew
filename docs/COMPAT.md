@@ -34,6 +34,10 @@ Revalidation, the same for every file of 1.1 and shared by both tools
 - A conditional request that breaks off (curl's exit code 56) is sent once more
   without the ETag. When `HOMEBREW_API_DOMAIN` fails, the default domain is
   asked, unconditionally and without saving its ETag.
+- DIFFERENCE: when a 200 carries exactly the bytes already cached (a server
+  that ignored the validator, or a retry that dropped it), fastbrew keeps the
+  file, saves the new ETag and reports nothing updated. Homebrew replaces the
+  file and counts it as an update.
 - `$PREFIX/var/homebrew/locks/<file name>.download.lock` is held meanwhile. A
   second process waits for it, then looks at the mtime again before it asks.
 - Without `update`, the packages file is good for 7 days and the plain JSON

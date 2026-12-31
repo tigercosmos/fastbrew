@@ -220,6 +220,15 @@ fn fetch_api_file(
                 let _ = std::fs::remove_file(target);
                 return Err(verification_error(&reason, url));
             }
+            // A server that ignores the validator, or a retry that had to
+            // drop it, sends the file we already have: nothing was updated.
+            if std::fs::read(target).is_ok_and(|cached| cached == body) {
+                if let Some(new_etag) = new_etag.filter(|_| *url == primary) {
+                    etag.save(&new_etag, url);
+                }
+                touch_now(target);
+                return Ok(FetchOutcome::Unchanged);
+            }
             // In this order, an interruption never leaves a validator next to
             // a file it does not describe.
             etag.remove();
