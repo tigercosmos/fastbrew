@@ -122,6 +122,29 @@ impl BottleRef {
         )
     }
 
+    /// Whether the bottle comes from a `HOMEBREW_BOTTLE_DOMAIN` that is a plain
+    /// web server with one file per bottle, as any domain is that does not
+    /// match `GitHubPackages::URL_REGEX`.
+    pub fn on_flat_mirror(&self, cfg: &crate::config::Config) -> bool {
+        self.default_domain_fallback(cfg).is_some()
+            && !self.root_url.starts_with("https://ghcr.io/v2/")
+    }
+
+    /// The same bottle under Homebrew's own root, which stands in for a mirror
+    /// set by `HOMEBREW_BOTTLE_DOMAIN`. `None` when no such mirror is in use.
+    pub fn default_domain_fallback(&self, cfg: &crate::config::Config) -> Option<BottleRef> {
+        let default = crate::config::DEFAULT_BOTTLE_DOMAIN;
+        (cfg.bottle_domain != default && self.root_url == cfg.bottle_domain).then(|| BottleRef {
+            root_url: default.to_string(),
+            ..self.clone()
+        })
+    }
+
+    /// The bottle's URL on a plain web server (`Bottle::Filename#url_encode`).
+    pub fn flat_url(&self) -> String {
+        format!("{}/{}", self.root_url, url_encode(&self.flat_filename()))
+    }
+
     pub fn blob_url(&self) -> String {
         format!(
             "{}/{}/blobs/sha256:{}",
@@ -142,21 +165,40 @@ impl BottleRef {
 
     /// `<name>--<pkg_version>.<tag>.bottle[.<rebuild>].tar.gz`.
     pub fn filename(&self) -> String {
+        format!("{}--{}{}", self.name, self.pkg_version, self.extname())
+    }
+
+    /// The name a plain web server has the bottle under: one dash, not two.
+    pub fn flat_filename(&self) -> String {
+        format!("{}-{}{}", self.name, self.pkg_version, self.extname())
+    }
+
+    /// `Bottle::Filename#extname`.
+    pub fn extname(&self) -> String {
         let rebuild = if self.rebuild > 0 {
             format!(".{}", self.rebuild)
         } else {
             String::new()
         };
-        format!(
-            "{}--{}.{}.bottle{}.tar.gz",
-            self.name, self.pkg_version, self.tag, rebuild
-        )
+        format!(".{}.bottle{rebuild}.tar.gz", self.tag)
     }
 
     /// `<name>-<version[-rebuild]>.bottle_manifest.json`.
     pub fn manifest_filename(&self) -> String {
         format!("{}-{}.bottle_manifest.json", self.name, self.manifest_tag())
     }
+}
+
+/// `ERB::Util.url_encode`.
+fn url_encode(text: &str) -> String {
+    text.bytes()
+        .map(|b| match b {
+            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_' | b'-' | b'.' | b'~' => {
+                (b as char).to_string()
+            }
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
 }
 
 #[cfg(test)]

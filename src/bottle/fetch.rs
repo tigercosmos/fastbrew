@@ -30,6 +30,7 @@ use sha2::{Digest, Sha256};
 
 use crate::config::Config;
 use crate::error::{Error, Result};
+use crate::keg::lock::lock_download_or_wait;
 use crate::output;
 
 use super::{BottleRef, BottleTab, ManifestDigest};
@@ -109,7 +110,14 @@ pub fn fetch_manifest(cfg: &Config, bottle: &BottleRef, quiet: bool) -> Result<M
             }
             parsed
         }
-        None => download_manifest(cfg, bottle, &url, &path)?,
+        None => {
+            let _lock = lock_download_or_wait(cfg, &incomplete_path(&path), quiet)?;
+            // Another process may have fetched it while this one waited.
+            match cached_manifest(cfg, bottle) {
+                Some(manifest) => return Ok(manifest),
+                None => download_manifest(cfg, bottle, &url, &path)?,
+            }
+        }
     };
     link_into_cache(
         cfg,
@@ -132,8 +140,20 @@ fn download_manifest(
         Some(ManifestDigest::Bottle(_)) => OCI_MANIFEST_ACCEPT,
         Some(ManifestDigest::Index(_)) | None => OCI_INDEX_ACCEPT,
     };
+    // A mirror set by `HOMEBREW_BOTTLE_DOMAIN` gets the first chance to serve
+    // the manifest, but many hold nothing except the bottles, so Homebrew's
+    // own registry is asked next.
+    let fallback = bottle
+        .default_domain_fallback(cfg)
+        .map(|fallback| fallback.manifest_url());
     let fetch = || -> Result<(Result<ParsedManifest>, Vec<u8>)> {
-        let body = http_get(cfg, url, Some(accept), cfg.curl_retries)?;
+        let body = match (
+            http_get(cfg, url, Some(accept), cfg.curl_retries),
+            &fallback,
+        ) {
+            (Err(_), Some(fallback)) => http_get(cfg, fallback, Some(accept), cfg.curl_retries)?,
+            (body, _) => body?,
+        };
         Ok((parse_manifest(&body, path, bottle), body))
     };
     let (mut parsed, mut body) = fetch()?;
@@ -164,43 +184,87 @@ pub fn download_sizes(cfg: &Config, bottles: &[Option<BottleRef>]) -> Vec<Option
     }
 }
 
-/// Returns the path of the verified cached blob.
-pub fn fetch_blob(cfg: &Config, bottle: &BottleRef, quiet: bool) -> Result<PathBuf> {
-    let url = bottle.blob_url();
-    let path = cfg.cache_downloads().join(format!(
+/// `Utils::Bottles.path_resolved_basename`.
+fn blob_url(cfg: &Config, bottle: &BottleRef) -> String {
+    if bottle.on_flat_mirror(cfg) {
+        bottle.flat_url()
+    } else {
+        bottle.blob_url()
+    }
+}
+
+fn blob_path(cfg: &Config, bottle: &BottleRef) -> PathBuf {
+    let name = if bottle.on_flat_mirror(cfg) {
+        bottle.flat_filename()
+    } else {
+        bottle.filename()
+    };
+    cfg.cache_downloads().join(format!(
         "{}--{}",
-        url_hash(&url),
-        safe_filename(&bottle.filename())
-    ));
+        url_hash(&blob_url(cfg, bottle)),
+        safe_filename(&name)
+    ))
+}
+
+/// Returns the path of the verified cached blob.
+///
+/// `Bottle#fetch`: a bottle that a `HOMEBREW_BOTTLE_DOMAIN` mirror does not
+/// have comes from Homebrew's own registry. One that is there but has the
+/// wrong checksum is an error.
+pub fn fetch_blob(cfg: &Config, bottle: &BottleRef, quiet: bool) -> Result<PathBuf> {
+    let error = match fetch_blob_from_root(cfg, bottle, quiet) {
+        Err(error) if !is_sha256_mismatch(&error) => error,
+        result => return result,
+    };
+    let Some(fallback) = bottle.default_domain_fallback(cfg) else {
+        return Err(error);
+    };
+    output::opoo("Bottle missing, falling back to the default domain...");
+    fetch_manifest(cfg, &fallback, quiet)?;
+    fetch_blob_from_root(cfg, &fallback, quiet)
+}
+
+fn fetch_blob_from_root(cfg: &Config, bottle: &BottleRef, quiet: bool) -> Result<PathBuf> {
+    let url = blob_url(cfg, bottle);
+    let path = blob_path(cfg, bottle);
 
     if !quiet {
         println!("{}", output::format_ohai(&format!("Downloading {url}")));
     }
-    let reusable = path.is_file() && file_sha256(&path)? == bottle.sha256.to_lowercase();
-    if reusable {
+    let reusable = || -> Result<bool> {
+        Ok(path.is_file() && file_sha256(&path)? == bottle.sha256.to_lowercase())
+    };
+    if reusable()? {
         if !quiet {
             println!("Already downloaded: {}", path.display());
         }
     } else {
-        download_blob(cfg, bottle, &url, &path, quiet)?;
+        let _lock = lock_download_or_wait(cfg, &incomplete_path(&path), quiet)?;
+        // Another process may have fetched it while this one waited.
+        if !reusable()? {
+            download_blob(cfg, bottle, &url, &path, quiet)?;
+        }
     }
+    // The link takes its extension from the URL, and a registry's has none.
+    let extension = if bottle.on_flat_mirror(cfg) {
+        bottle.extname()
+    } else {
+        String::new()
+    };
     link_into_cache(
         cfg,
         &path,
-        &format!("{}--{}", bottle.name, bottle.pkg_version),
+        &format!("{}--{}{extension}", bottle.name, bottle.pkg_version),
     )?;
     Ok(path)
 }
 
 /// Cached blob path if present and complete (no checksum verification).
 pub fn cached_blob_path(cfg: &Config, bottle: &BottleRef) -> Option<PathBuf> {
-    let url = bottle.blob_url();
-    let path = cfg.cache_downloads().join(format!(
-        "{}--{}",
-        url_hash(&url),
-        safe_filename(&bottle.filename())
-    ));
-    path.is_file().then_some(path)
+    std::iter::once(bottle.clone())
+        .chain(bottle.default_domain_fallback(cfg))
+        .map(|bottle| blob_path(cfg, &bottle))
+        .find(|path| path.is_file())
 }
 
 /// Fetch every manifest, then every blob, at most `cfg.download_concurrency`
@@ -260,6 +324,10 @@ fn sha256_mismatch(expected: &str, actual: &str, path: &Path) -> Error {
         "SHA-256 mismatch\nExpected: {expected}\n  Actual: {actual}\n          File: {}\nTo retry an incomplete download, remove the file above.",
         path.display()
     ))
+}
+
+fn is_sha256_mismatch(error: &Error) -> bool {
+    matches!(error, Error::User(message) if message.starts_with("SHA-256 mismatch"))
 }
 
 /// Check a manifest against the recorded digest and pick this bottle's entry.
@@ -357,7 +425,13 @@ fn download_blob(
             Ok(actual) => {
                 last_error = Some(sha256_mismatch(&expected, &actual, &incomplete));
             }
-            Err(e) => last_error = Some(e),
+            Err(e) => {
+                let retry = is_transient(&e);
+                last_error = Some(e);
+                if !retry {
+                    break;
+                }
+            }
         }
     }
     let _ = std::fs::remove_file(&incomplete);
@@ -444,10 +518,28 @@ fn http_get(cfg: &Config, url: &str, accept: Option<&str>, retries: u32) -> Resu
             Ok(body)
         }) {
             Ok(body) => return Ok(body),
-            Err(e) => last_error = Some(e),
+            Err(e) => {
+                let retry = is_transient(&e);
+                last_error = Some(e);
+                if !retry {
+                    break;
+                }
+            }
         }
     }
     Err(last_error.unwrap_or_else(|| Error::user(format!("Failed to download {url}"))))
+}
+
+/// Whether `curl --retry` would try again: any failure but an HTTP client
+/// error other than 408 and 429.
+fn is_transient(error: &Error) -> bool {
+    let Error::User(message) = error else {
+        return true;
+    };
+    let status = message
+        .rsplit_once(": HTTP ")
+        .and_then(|(_, status)| status.parse::<u16>().ok());
+    !matches!(status, Some(400..=499)) || matches!(status, Some(408 | 429))
 }
 
 fn request(cfg: &Config, url: &str, accept: Option<&str>) -> Result<reqwest::blocking::Response> {
@@ -536,7 +628,11 @@ fn is_credentialed_host(cfg: &Config, url: &str) -> bool {
     if host_matches(&format!("https://{GITHUB_PACKAGES_HOST}")) {
         return true;
     }
-    cfg.bottle_domain != crate::config::DEFAULT_BOTTLE_DOMAIN && host_matches(&cfg.bottle_domain)
+    // Only a mirror's manifests go through the GitHub Packages strategy; its
+    // bottles are plain files.
+    cfg.bottle_domain != crate::config::DEFAULT_BOTTLE_DOMAIN
+        && url.contains("/manifests/")
+        && host_matches(&cfg.bottle_domain)
 }
 
 fn authorization(cfg: &Config) -> Option<String> {
@@ -761,16 +857,24 @@ mod tests {
             assert_eq!(authorization_for(&cfg, url), None, "{url}");
         }
 
-        // A bottle domain the user configured does get them, the way
-        // `github_packages_manifest_resource` keeps the strategy for it.
+        // A bottle domain the user configured gets them for its manifests, the
+        // way `github_packages_manifest_resource` keeps the strategy for it.
+        // Its bottles are plain downloads.
         cfg.bottle_domain = "https://mirror.example.com/v2/homebrew/core".into();
         assert_eq!(
             authorization_for(
                 &cfg,
-                "https://mirror.example.com/v2/homebrew/core/jq/blobs/sha256:aa"
+                "https://mirror.example.com/v2/homebrew/core/jq/manifests/1.8.2"
             )
             .as_deref(),
             Some("Bearer secret")
+        );
+        assert_eq!(
+            authorization_for(
+                &cfg,
+                "https://mirror.example.com/v2/homebrew/core/jq-1.8.2.arm64_tahoe.bottle.tar.gz"
+            ),
+            None
         );
         assert_eq!(
             authorization_for(&cfg, ghcr).as_deref(),
@@ -997,6 +1101,111 @@ mod tests {
             !cached.exists(),
             "a manifest that failed the check was cached"
         );
+    }
+
+    #[test]
+    fn a_mirror_serves_bottles_as_plain_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = Config::for_test(tmp.path());
+        let body = b"a bottle".to_vec();
+        let sha = hex::encode(Sha256::digest(&body));
+        let mut b = bottle("openssl@3", "3.6.1", 1, &sha);
+        assert_eq!(b.default_domain_fallback(&cfg), None);
+
+        let (root, server) = serve(vec![body.clone()]);
+        cfg.bottle_domain = root.clone();
+        b.root_url = root.clone();
+        let path = fetch_blob(&cfg, &b, true).unwrap();
+        let heads = server.join().unwrap();
+        assert!(
+            heads[0].starts_with(
+                "get /v2/homebrew/core/openssl%403-3.6.1.arm64_tahoe.bottle.1.tar.gz http"
+            ),
+            "{}",
+            heads[0]
+        );
+        assert!(!heads[0].contains("authorization:"), "{}", heads[0]);
+        assert_eq!(std::fs::read(&path).unwrap(), body);
+        assert_eq!(cached_blob_path(&cfg, &b), Some(path.clone()));
+        let url = format!("{root}/openssl%403-3.6.1.arm64_tahoe.bottle.1.tar.gz");
+        assert_eq!(
+            path.file_name().unwrap().to_string_lossy(),
+            format!(
+                "{}--openssl@3-3.6.1.arm64_tahoe.bottle.1.tar.gz",
+                url_hash(&url)
+            )
+        );
+        assert!(
+            cfg.cache
+                .join("openssl@3--3.6.1.arm64_tahoe.bottle.1.tar.gz")
+                .is_symlink()
+        );
+        assert!(
+            cfg.locks_dir()
+                .join(format!(
+                    "{}.incomplete.download.lock",
+                    path.file_name().unwrap().to_string_lossy()
+                ))
+                .is_file()
+        );
+    }
+
+    #[test]
+    fn a_mirror_falls_back_to_homebrews_own_registry() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = Config::for_test(tmp.path());
+        // `HOMEBREW_ARTIFACT_DOMAIN` sends what goes to ghcr.io to the test
+        // server; nothing listens where the mirror should be.
+        cfg.curl_retries = 0;
+        cfg.bottle_domain = "http://127.0.0.1:9/bottles".into();
+        let body = b"a bottle".to_vec();
+        let sha = hex::encode(Sha256::digest(&body));
+        let manifest = String::from_utf8(own_manifest("a"))
+            .unwrap()
+            .replace("\"bb\"", &format!("\"{sha}\""))
+            .into_bytes();
+
+        let (root, server) = serve(vec![manifest.clone(), manifest.clone(), body.clone()]);
+        cfg.artifact_domain = Some(root.trim_end_matches("/v2/homebrew/core").to_string());
+        let mut b = pinned(ManifestDigest::Bottle, &manifest);
+        b.root_url = cfg.bottle_domain.clone();
+        b.sha256 = sha.clone();
+        fetch_manifest(&cfg, &b, true).unwrap();
+        let path = fetch_blob(&cfg, &b, true).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), body);
+        assert_eq!(cached_blob_path(&cfg, &b), Some(path));
+        let heads = server.join().unwrap();
+        assert!(
+            heads[0].starts_with("get /v2/homebrew/core/jq/manifests/sha256:"),
+            "{}",
+            heads[0]
+        );
+        assert!(
+            heads[2].starts_with(&format!("get /v2/homebrew/core/jq/blobs/sha256:{sha}")),
+            "{}",
+            heads[2]
+        );
+
+        // A bottle with the wrong contents is an error, not a missing one.
+        let (root, server) = serve(vec![b"tampered".to_vec()]);
+        cfg.bottle_domain = root.clone();
+        b.root_url = root;
+        b.pkg_version = "1.8.3".into();
+        let err = fetch_blob(&cfg, &b, true).unwrap_err();
+        server.join().unwrap();
+        assert!(err.to_string().starts_with("SHA-256 mismatch"), "{err}");
+    }
+
+    #[test]
+    fn client_errors_are_not_retried() {
+        let error = |status: u16| Error::user(format!("Failed to download x: HTTP {status}"));
+        assert!(!is_transient(&error(404)));
+        assert!(!is_transient(&error(403)));
+        assert!(is_transient(&error(429)));
+        assert!(is_transient(&error(503)));
+        assert!(is_transient(&Error::user(
+            "Failed to download x: timed out"
+        )));
     }
 
     #[test]

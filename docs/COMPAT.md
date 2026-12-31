@@ -179,9 +179,21 @@ comes from `/System/Library/CoreServices/SystemVersion.plist`
 - Request by tag: `GET /v2/homebrew/core/<image>/manifests/<tag>` with headers `Authorization: Bearer QQ==` and `Accept: application/vnd.oci.image.index.v1+json`. Response is an OCI image index. Select the entry whose `annotations["org.opencontainers.image.ref.name"]` equals `<version>.<bottle_tag>` (rebuild 0) or `<version>.<bottle_tag>.<rebuild>`; for `:all` bottles the tag part is `all`. When the API says `bottle_tag` is another tag, select that tag.
 - Per-platform annotations: `sh.brew.bottle.digest` (sha256 of the blob; must be there and equal the API `bottle_checksum`), `sh.brew.bottle.size`, `sh.brew.bottle.installed_size`, `sh.brew.license`, `sh.brew.path_exec_files`, `sh.brew.sbom.supplement`, `sh.brew.tab` (JSON string; keys `homebrew_version`, `changed_files`, `linkage_files` (optional), `binary_relocation_files` (optional), `padded_prefix` (optional bool), `built_prefix` (optional), `source_modified_time`, `compiler`, `runtime_dependencies`, `arch`, `built_on`).
 - Blob: `GET /v2/homebrew/core/<image>/blobs/sha256:<digest>` with the same Authorization header; follows a redirect to a CDN. Body is a gzip tarball whose entries start with `<name>/<version>/`.
+- A `HOMEBREW_BOTTLE_DOMAIN` mirror (`Bottle#fetch`, `Bottle#manifest_resource`):
+  - Unless it is `https://ghcr.io/v2/<org>/<repo>` itself, it is a plain web
+    server: the bottle is `<domain>/<name>-<pkg_version>.<bottle_tag>.bottle[.<rebuild>].tar.gz`,
+    URL-encoded (`openssl%403-...`), with no `Authorization` header.
+  - The manifest is asked from the mirror first and from
+    `https://ghcr.io/v2/homebrew/core` when the mirror has none, since many
+    mirrors hold only the bottles.
+  - A bottle the mirror does not have comes from ghcr.io, after `Warning:
+    Bottle missing, falling back to the default domain...`. A checksum
+    mismatch is an error, not a missing bottle.
+  - fastbrew does not support a plain web server as a third-party tap's own
+    `root_url`: Homebrew takes such a bottle's tab from the receipt inside it.
 - `HOMEBREW_GITHUB_PACKAGES_TOKEN`/`_USER` may replace the anonymous token; `HOMEBREW_ARTIFACT_DOMAIN` rewrites the ghcr host.
-- The `Authorization` header goes only to GitHub Packages itself and to a
-  `HOMEBREW_BOTTLE_DOMAIN` the user configured. Homebrew attaches it from
+- The `Authorization` header goes only to GitHub Packages itself and to the
+  manifests of a `HOMEBREW_BOTTLE_DOMAIN` the user configured. Homebrew attaches it from
   `CurlGitHubPackagesDownloadStrategy`, which `DownloadStrategyDetector`
   selects for `https://ghcr.io/v2/...` alone, so a third-party tap's own
   `bottle do root_url` downloads through the plain curl strategy with no
@@ -194,6 +206,7 @@ Cache naming (shared with Homebrew):
 
 - Blob: `$CACHE/downloads/<sha256 hex of the blob URL>--<name>--<pkg_version>.<bottle_tag>.bottle[.<rebuild>].tar.gz` and a symlink `$CACHE/<name>--<pkg_version>.<bottle_tag>.bottle[.<rebuild>].tar.gz` pointing to it (Homebrew's symlink is `<name>--<pkg_version>` without extension as seen on disk: `jq--1.8.2 -> downloads/<hash>--jq--1.8.2.arm64_tahoe.bottle.1.tar.gz`). Use the on-disk form: symlink name `<name>--<pkg_version>`.
 - Manifest: `$CACHE/downloads/<sha256 hex of the manifest URL, by digest when there is one>--<name>-<version[-rebuild]>.bottle_manifest.json` with symlink `$CACHE/<name>_bottle_manifest--<version[-rebuild]>`.
+- From a plain-file mirror: `$CACHE/downloads/<sha256 hex of the URL>--<name>-<pkg_version>.<bottle_tag>.bottle[.<rebuild>].tar.gz` (one dash) with symlink `$CACHE/<name>--<pkg_version>.<bottle_tag>.bottle[.<rebuild>].tar.gz`.
 - Partial downloads use a `.incomplete` suffix.
 
 ## 3. Keg layout and receipt
@@ -605,6 +618,8 @@ Label naming (`service/names.rb`): `sh.brew.<name>` is the default for the plist
 
 Generation rules (`Library/Homebrew/service.rb#to_plist`): `Label`, `ProgramArguments` (the resolved run command, placeholders replaced), `RunAtLoad` (`@run_at_load`, which is `true` unless the formula says `run_at_load false`; `run_type` does not change it, and the API never carries the flag, so bottled formulae always get `true`), then optionally `LaunchOnlyOnce`, `LegacyTimers`, `ExitTimeOut`, `TimeOut`, `ThrottleInterval`, `ProcessType` (capitalized), `Nice`, `StartInterval` (interval), `WorkingDirectory`, `RootDirectory`, `StandardInPath`, `StandardOutPath`, `StandardErrorPath`, `EnvironmentVariables` (with `PATH` prepended by `$PREFIX/bin:$PREFIX/sbin:/usr/bin:/bin:/usr/sbin:/sbin` when `environment_variables` includes `PATH: std_service_path_env`), `KeepAlive` (true, `{SuccessfulExit: b}`, `{Crashed: b}`, `{PathState: path}`), `Sockets`, `StartCalendarInterval` (cron fields that are not `*`), `LimitLoadToSessionType: [Aqua, Background, LoginWindow, StandardIO, System]`.
 
+User overrides (`Service#effective_environment_variables`): the `KEY=value` lines of `$XDG_CONFIG_HOME/homebrew/services/<name>.env` (default `~/.homebrew/services/<name>.env`) replace or add to `EnvironmentVariables` whenever a service file is generated, at install time and by `start`/`run`/`restart`. A file that group or others may write is skipped with a warning, and so is any file for a root service.
+
 XML format: the Ruby `plist` gem (`plist/generator.rb`) **sorts every dictionary by its key**, so the insertion order above only decides which keys appear, never where. One tab per nesting level, `<true/>`/`<false/>` for booleans, `<integer>`/`<string>`, `CGI.escapeHTML` for text, and the fixed three-line header ending in `<plist version="1.0">`. `FormulaInstaller#install_service` writes both files mode 0644 and creates `$PREFIX/var/log` when the plist text mentions it.
 
 Runtime: user services live in `~/Library/LaunchAgents/<label>.plist` (domain `gui/<uid>`, or `user/<uid>` with a warning under `SUDO_USER`, or `SSH_TTY` when someone else owns `/dev/console`), root services in `/Library/LaunchDaemons` (domain `system`).
@@ -631,8 +646,6 @@ With no service installed, `list` prints nothing at all and `list --json` prints
 ## 8. Version comparison
 
 Port of `Library/Homebrew/version.rb`. Tokenize with the alternation (in
-User overrides (`Service#effective_environment_variables`): the `KEY=value` lines of `$XDG_CONFIG_HOME/homebrew/services/<name>.env` (default `~/.homebrew/services/<name>.env`) replace or add to `EnvironmentVariables` whenever a service file is generated, at install time and by `start`/`run`/`restart`. A file that group or others may write is skipped with a warning, and so is any file for a root service.
-
 this order, case-insensitive): `alpha[0-9]*|a[0-9]+`, `beta[0-9]*|b[0-9]+`,
 `pre[0-9]*`, `rc[0-9]*`, `p[0-9]*`, `.post[0-9]+`, `[0-9]+`, `[a-z]+`. Compare
 token by token; a missing token is the null token; numeric 0 equals null;
