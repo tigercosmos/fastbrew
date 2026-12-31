@@ -694,10 +694,10 @@ fn formula_info(
     lines.extend(formula.license_string().map(|l| format!("License: {l}")));
     let from_source = !installed && !disabled && !formula.incompatible && !is_bottled(cfg, formula);
     if tty {
-        if installed && keg::is_pinned(cfg, &formula.name) {
+        if installed && keg::installed::is_pinned(cfg, formula) {
             lines.extend(pinned_line(
-                outdated_ops::pinned_version(cfg, &formula.name),
-                &cfg.pinned_record(&formula.name),
+                keg::installed::pinned_version(cfg, formula).map(|v| v.to_string()),
+                &keg::installed::pin_record(cfg, formula),
             ));
         } else if from_source {
             lines.push("Installs from source: yes".to_string());

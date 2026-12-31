@@ -144,7 +144,7 @@ fn formula_json(ctx: &Ctx, formula: &FormulaEntry) -> Result<Value> {
     );
     map.insert(
         "pinned".into(),
-        Value::Bool(keg::is_pinned(&ctx.cfg, &formula.name)),
+        Value::Bool(keg::installed::is_pinned(&ctx.cfg, formula)),
     );
     map.insert(
         "outdated".into(),
