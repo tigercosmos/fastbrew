@@ -22,11 +22,8 @@ use crate::ops::steps::{self, StepContext};
 /// so it is handed over (or reported) instead.
 pub fn run_post_install(cfg: &Config, formula: &FormulaEntry, keg: &Keg) -> Result<()> {
     let steps = steps::steps_from_value(&formula.post_install_steps);
-    if steps.is_empty() {
-        if needs_ruby_post_install(formula) {
-            return delegate_post_install(cfg, formula);
-        }
-        return Ok(());
+    if needs_ruby_post_install(formula) {
+        return delegate_post_install(cfg, formula);
     }
     let ctx = StepContext::new(cfg, formula, keg);
     steps::run(&ctx, &steps)
@@ -37,12 +34,17 @@ pub fn has_post_install(formula: &FormulaEntry) -> bool {
     !formula.post_install_steps.is_empty() || needs_ruby_post_install(formula)
 }
 
-/// A Ruby `post_install` with nothing declarative to run in its place.
+/// A Ruby `post_install` with nothing declarative to run in its place, or a
+/// step only Homebrew's Ruby implements (python's pip bootstrap, PHP's PEAR
+/// set-up).
 pub fn needs_ruby_post_install(formula: &FormulaEntry) -> bool {
-    formula.post_install_defined && formula.post_install_steps.is_empty()
+    if formula.post_install_steps.is_empty() {
+        return formula.post_install_defined;
+    }
+    steps::need_ruby(&steps::steps_from_value(&formula.post_install_steps))
 }
 
-/// Run `brew postinstall <formula>` for a Ruby `post_install`.
+/// Run `brew postinstall <formula>` for post-install work that needs Ruby.
 ///
 /// Without a `brew` to hand it to there is nothing fastbrew can do, so it says
 /// what is missing and makes the command exit 1. The keg stays: it is
@@ -62,7 +64,7 @@ fn delegate_post_install(cfg: &Config, formula: &FormulaEntry) -> Result<()> {
         ))),
         Err(_) => {
             crate::output::opoo(&format!(
-                "{full}'s post_install requires the Ruby formula DSL; run: brew postinstall {full}"
+                "{full}'s post-install needs Homebrew's Ruby; run: brew postinstall {full}"
             ));
             crate::output::set_failed();
             Ok(())

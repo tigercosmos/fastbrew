@@ -173,7 +173,7 @@ soon as its own blob and its dependencies' kegs are ready.
 
 ## 7. Declarative post-install steps
 
-Homebrew 6 serializes core formulae's `post_install` blocks as
+Homebrew serializes core formulae's `post_install` blocks as
 `post_install_steps` (types observed: `run`, `mkdir_p`, `mkdir`, `touch`,
 `symlink`, `copy`, `move`, `move_children`, `remove`, `link_dir`,
 `link_children`, `write`, `inreplace`, `set_permissions`, `set_ownership`,
@@ -188,8 +188,11 @@ a `base` (`homebrew_prefix`, `prefix`, `opt_prefix`, `bin`, `lib`, `etc`,
 `var`, `share`, `frameworks`, `libexec`, `pkgetc`, `pkgshare`, `home`, ...)
 and template tokens (`{{version}}`, `{{version.major}}`,
 `{{version.major_minor}}`, `{{name}}`, `{{HOMEBREW_PREFIX}}`, `{{arch}}`).
-The executor is a port of `Library/Homebrew/install_steps.rb`. Unknown step
-types abort post-install with a clear error and suggest `brew postinstall`.
+The executor is a port of `Library/Homebrew/install_steps/`. A formula with a
+`configure_php`, `bootstrap_cpython`, `bootstrap_pypy`,
+`configure_glibc_runtime` or `delete_keychain_certificate` step runs all of its
+steps through `brew postinstall`. Unknown step types abort post-install with a
+clear error and suggest the same command.
 
 ## 8. Cask pipeline
 

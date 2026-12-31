@@ -14,6 +14,7 @@ use std::process::{Command, Stdio};
 
 use serde_json::{Map, Value};
 
+use crate::cask::perms::{Sudo, Tool};
 use crate::cask::steps::{normalise, run_tool, version_major, version_major_minor};
 use crate::config::Config;
 use crate::error::{Error, Result};
@@ -167,7 +168,7 @@ impl<'a> StepContext<'a> {
 
     fn path_spec_exists(&self, spec: &Value) -> bool {
         self.expand_glob(spec)
-            .map(|paths| paths.iter().any(|p| p.exists() || p.is_symlink()))
+            .map(|paths| paths.iter().any(|p| p.exists()))
             .unwrap_or(false)
     }
 
@@ -196,9 +197,7 @@ fn glob_or_literal(path: &Path) -> Vec<PathBuf> {
     if !text.contains(['?', '*', '[', '{']) {
         return vec![path.to_path_buf()];
     }
-    glob::glob(&text)
-        .map(|paths| paths.flatten().collect())
-        .unwrap_or_else(|_| vec![path.to_path_buf()])
+    crate::cask::directives::glob_paths(&text)
 }
 
 /// `DSL.normalise_path_value`: a string, or `{path:, base:}`.
@@ -241,6 +240,40 @@ pub fn steps_from_value(values: &[Value]) -> Vec<Step> {
         .collect()
 }
 
+/// Whether a step that applies to this system needs Homebrew's Ruby: the
+/// language runtime set-ups, which call into Homebrew's own PyPI and PHP code.
+pub fn need_ruby(steps: &[Step]) -> bool {
+    steps.iter().any(|step| {
+        let kind = step.get("type").and_then(Value::as_str).unwrap_or_default();
+        RUBY_STEPS.contains(&kind)
+            && step
+                .get("guards")
+                .and_then(Value::as_array)
+                .is_none_or(|guards| {
+                    guards
+                        .iter()
+                        .filter(|guard| guard["condition"] == "on")
+                        .all(on_guard_matches)
+                })
+    })
+}
+
+const RUBY_STEPS: [&str; 5] = [
+    "configure_glibc_runtime",
+    "configure_php",
+    "bootstrap_cpython",
+    "bootstrap_pypy",
+    "delete_keychain_certificate",
+];
+
+fn on_guard_matches(guard: &Value) -> bool {
+    match guard.get("value").and_then(Value::as_str) {
+        Some("macos") => cfg!(target_os = "macos"),
+        Some("linux") => cfg!(target_os = "linux"),
+        _ => false,
+    }
+}
+
 /// Run every step of a formula's `post_install_steps`.
 pub fn run(ctx: &StepContext<'_>, steps: &[Step]) -> Result<()> {
     let mut guard_cache: BTreeMap<String, bool> = BTreeMap::new();
@@ -266,11 +299,7 @@ fn guards_match(ctx: &StepContext<'_>, step: &Step, cache: &mut BTreeMap<String,
         let matches = match condition {
             "if_exists" => ctx.path_spec_exists(guard),
             "unless_exists" => !ctx.path_spec_exists(guard),
-            "on" => match guard.get("value").and_then(Value::as_str) {
-                Some("macos") => cfg!(target_os = "macos"),
-                Some("linux") => cfg!(target_os = "linux"),
-                _ => false,
-            },
+            "on" => on_guard_matches(guard),
             _ => false,
         };
         cache.insert(key, matches);
@@ -322,21 +351,24 @@ fn run_step(ctx: &StepContext<'_>, step: &Step) -> Result<()> {
                 std::fs::create_dir_all(parent)?;
             }
             let destination = destination(&source, &target);
-            let overwrite =
-                !step.contains_key("overwrite") || flag(step, "overwrite") || flag(step, "force");
-            if destination.exists() && !overwrite {
-                return Err(Error::user(format!(
-                    "File exists - {}",
-                    destination.display()
-                )));
+            if step.contains_key("overwrite") {
+                let overwrite = flag(step, "overwrite") || flag(step, "force");
+                if destination.exists() && !overwrite {
+                    return Err(file_exists(&destination));
+                }
+                // Nothing is removed for a source that is not there.
+                if overwrite && destination != source && (source.exists() || source.is_symlink()) {
+                    remove_path(&destination)?;
+                }
             }
-            if overwrite
-                && destination != source
-                && (destination.exists() || destination.is_symlink())
-            {
-                remove_path(&destination)?;
-            }
-            move_path(&source, &destination)?;
+            move_file(&source, &destination).or_else(|e| {
+                // `FileUtils.mv force: true` swallows the error.
+                if !step.contains_key("overwrite") && flag(step, "force") {
+                    Ok(())
+                } else {
+                    Err(e)
+                }
+            })?;
         }
         "move_children" | "move_contents" => {
             let source = ctx.resolve_path(field(step, "source")?)?;
@@ -347,7 +379,7 @@ fn run_step(ctx: &StepContext<'_>, step: &Step) -> Result<()> {
                     continue;
                 }
                 let dst = target.join(child.file_name().unwrap_or_default());
-                move_path(&child, &dst)?;
+                move_file(&child, &dst)?;
             }
         }
         "copy" => {
@@ -359,15 +391,25 @@ fn run_step(ctx: &StepContext<'_>, step: &Step) -> Result<()> {
             let destination = destination(&source, &target);
             let overwrite = step.get("overwrite") != Some(&Value::Bool(false));
             if destination.exists() && !overwrite {
-                return Err(Error::user(format!(
-                    "File exists - {}",
-                    destination.display()
-                )));
+                return Err(file_exists(&destination));
             }
-            if overwrite && (destination.exists() || destination.is_symlink()) {
-                remove_path(&destination)?;
+            // A symlinked source is followed, and a directory is merged into
+            // one that is already there.
+            let source = std::fs::canonicalize(&source)?;
+            if flag(step, "recursive") {
+                copy_over(&source, &destination, overwrite)?;
+            } else {
+                if source.is_dir() {
+                    return Err(Error::user(format!(
+                        "Is a directory - {}",
+                        source.display()
+                    )));
+                }
+                if overwrite && destination.is_symlink() {
+                    std::fs::remove_file(&destination)?;
+                }
+                std::fs::copy(&source, &destination)?;
             }
-            copy_path(&source, &destination)?;
         }
         "remove" => {
             let mut paths: Vec<PathBuf> = Vec::new();
@@ -401,21 +443,35 @@ fn run_step(ctx: &StepContext<'_>, step: &Step) -> Result<()> {
             let path = ctx.resolve_path(field(step, "path")?)?;
             let before = ctx.expand_tokens(&string(step, "before")?);
             let after = ctx.expand_tokens(&string(step, "after")?);
-            let text = std::fs::read_to_string(&path)?;
-            let replaced = if flag(step, "regexp") {
-                let re = regex::Regex::new(&before)
-                    .map_err(|e| Error::user(format!("invalid inreplace pattern {before}: {e}")))?;
-                if flag(step, "first_only") {
-                    re.replace(&text, after.as_str()).into_owned()
-                } else {
-                    re.replace_all(&text, after.as_str()).into_owned()
-                }
-            } else if flag(step, "first_only") {
-                text.replacen(&before, &after, 1)
+            let text = std::fs::read(&path)?;
+            let pattern = if flag(step, "regexp") {
+                before.clone()
             } else {
-                text.replace(&before, &after)
+                regex::escape(&before)
             };
-            crate::keg::atomic_write(&path, replaced.as_bytes())?;
+            let options = step
+                .get("regexp_options")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            // Ruby's `^` and `$` always match at line ends; its `m` option is
+            // the `s` flag here.
+            let re = regex::bytes::RegexBuilder::new(&pattern)
+                .multi_line(true)
+                .case_insensitive(options & 1 != 0)
+                .ignore_whitespace(options & 2 != 0)
+                .dot_matches_new_line(options & 4 != 0)
+                .build()
+                .map_err(|e| Error::user(format!("invalid inreplace pattern {before}: {e}")))?;
+            let found = re.is_match(&text);
+            let limit = usize::from(flag(step, "first_only"));
+            let replaced = re.replacen(&text, limit, ruby_replacement(&after).as_bytes());
+            crate::keg::atomic_write(&path, &replaced)?;
+            if !found && !flag(step, "skip_audit") {
+                return Err(Error::user(format!(
+                    "inreplace failed\n{}:\n  expected replacement of {before:?} with {after:?}",
+                    path.display()
+                )));
+            }
         }
         "link_dir" => link_dir(ctx, step)?,
         "link_children" => {
@@ -434,9 +490,7 @@ fn run_step(ctx: &StepContext<'_>, step: &Step) -> Result<()> {
             let source = ctx.resolve_path(field(step, "source")?)?;
             for child in children(&source) {
                 let base = child.file_name().unwrap_or_default().to_string_lossy();
-                let link = target.join(format!("{prefix}{base}{suffix}"));
-                let _ = std::fs::remove_file(&link);
-                std::os::unix::fs::symlink(&child, &link)?;
+                install_symlink(&child, &target, &format!("{prefix}{base}{suffix}"))?;
             }
         }
         "symlink" => {
@@ -516,7 +570,7 @@ fn run_step(ctx: &StepContext<'_>, step: &Step) -> Result<()> {
                 return Ok(());
             }
             output::ohai(&format!(
-                "Changing ownership of paths required by {} with `sudo` (which may request your password)...",
+                "Changing ownership of paths required by {}...",
                 ctx.name
             ));
             let user = step
@@ -531,7 +585,11 @@ fn run_step(ctx: &StepContext<'_>, step: &Step) -> Result<()> {
             }
             args.push("--".to_string());
             args.push(format!("{user}:{group}"));
-            run_tool("/usr/sbin/chown", &args, &paths, true)?;
+            Tool::new("/usr/sbin/chown")
+                .args(args)
+                .args(&paths)
+                .sudo(Sudo::IfNeeded)
+                .run()?;
         }
         "install_gzipped_executable" => install_gzipped_executable(ctx, step)?,
         "compile_gsettings_schemas" => {
@@ -582,11 +640,7 @@ fn run_step(ctx: &StepContext<'_>, step: &Step) -> Result<()> {
             }
         }
         "configure_clang_system" => configure_clang_system(ctx)?,
-        "configure_glibc_runtime"
-        | "configure_php"
-        | "bootstrap_cpython"
-        | "bootstrap_pypy"
-        | "delete_keychain_certificate" => return Err(unsupported(&ctx.name, &kind)),
+        other if RUBY_STEPS.contains(&other) => return Err(unsupported(&ctx.name, &kind)),
         other => {
             return Err(Error::user(format!(
                 "Unknown post-install step '{other}' for {}.\nYou can run it manually using:\n  brew postinstall {}",
@@ -615,11 +669,7 @@ fn children(dir: &Path) -> Vec<PathBuf> {
 fn existing_paths(ctx: &StepContext<'_>, step: &Step) -> Result<Vec<PathBuf>> {
     let mut out = Vec::new();
     for spec in field(step, "paths")?.as_array().unwrap_or(&vec![]) {
-        out.extend(
-            ctx.expand_glob(spec)?
-                .into_iter()
-                .filter(|p| p.exists() || p.is_symlink()),
-        );
+        out.extend(ctx.expand_glob(spec)?.into_iter().filter(|p| p.exists()));
     }
     Ok(out)
 }
@@ -665,6 +715,80 @@ fn create_symlink(source: &str, target: &Path, step: &Step) -> Result<()> {
     Ok(())
 }
 
+fn file_exists(path: &Path) -> Error {
+    Error::user(format!("File exists - {}", path.display()))
+}
+
+/// `FileUtils.mv`: replaces a file, and refuses to replace a directory.
+fn move_file(source: &Path, destination: &Path) -> Result<()> {
+    if destination.is_dir() {
+        return Err(file_exists(destination));
+    }
+    move_path(source, destination)
+}
+
+/// `FileUtils.cp_r` with `remove_destination:`: merges into directories that
+/// exist, and unlinks a file before it writes the new one.
+fn copy_over(source: &Path, destination: &Path, overwrite: bool) -> Result<()> {
+    if source.is_dir() && !source.is_symlink() {
+        if overwrite && destination.is_symlink() {
+            std::fs::remove_file(destination)?;
+        }
+        std::fs::create_dir_all(destination)?;
+        for child in children(source) {
+            copy_over(
+                &child,
+                &destination.join(child.file_name().unwrap_or_default()),
+                overwrite,
+            )?;
+        }
+        return Ok(());
+    }
+    if overwrite && (destination.is_file() || destination.is_symlink()) {
+        std::fs::remove_file(destination)?;
+    }
+    copy_path(source, destination)
+}
+
+/// `Pathname#install_symlink`: a relative link, from real directory to real
+/// directory.
+fn install_symlink(source: &Path, dir: &Path, name: &str) -> Result<()> {
+    std::fs::create_dir_all(dir)?;
+    let dir = std::fs::canonicalize(dir)?;
+    let source = match (
+        source.parent().map(std::fs::canonicalize),
+        source.file_name(),
+    ) {
+        (Some(Ok(parent)), Some(base)) => parent.join(base),
+        _ => source.to_path_buf(),
+    };
+    let link = dir.join(name);
+    let _ = std::fs::remove_file(&link);
+    crate::keg::make_relative_symlink(&link, &source)?;
+    Ok(())
+}
+
+/// A Ruby `gsub` replacement (`\1`, `\0`, `\\`) in the `regex` crate's syntax.
+fn ruby_replacement(after: &str) -> String {
+    let mut out = String::with_capacity(after.len());
+    let mut chars = after.chars().peekable();
+    while let Some(c) = chars.next() {
+        match (c, chars.peek().copied()) {
+            ('$', _) => out.push_str("$$"),
+            ('\\', Some(digit)) if digit.is_ascii_digit() => {
+                chars.next();
+                out.push_str(&format!("${{{digit}}}"));
+            }
+            ('\\', Some('\\')) => {
+                chars.next();
+                out.push('\\');
+            }
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
 /// `link_dir`: mirror a directory tree with symlinks to its files.
 fn link_dir(ctx: &StepContext<'_>, step: &Step) -> Result<()> {
     let source_dir = ctx.resolve_path(field(step, "source")?)?;
@@ -679,16 +803,15 @@ fn link_dir(ctx: &StepContext<'_>, step: &Step) -> Result<()> {
         }
         let is_dir = source.is_dir() && !source.is_symlink();
         if !(link_target.is_dir() && !link_target.is_symlink()) {
-            if link_target.exists() || link_target.is_symlink() {
-                remove_path(&link_target)?;
-            }
+            // `rm_f`, which leaves nothing but a file or link to remove here.
+            let _ = std::fs::remove_file(&link_target);
             if let Some(parent) = link_target.parent() {
                 std::fs::create_dir_all(parent)?;
             }
             if is_dir {
                 std::fs::create_dir_all(&link_target)?;
-            } else {
-                std::os::unix::fs::symlink(&source, &link_target)?;
+            } else if let Some(parent) = link_target.parent() {
+                install_symlink(&source, parent, &base.to_string_lossy())?;
             }
         }
         if is_dir {
@@ -836,11 +959,12 @@ fn run_command_step(ctx: &StepContext<'_>, step: &Step) -> Result<()> {
         cmd.stdin(Stdio::null());
     }
     let capture_stdout = step.contains_key("stdout_path");
-    if capture_stdout || !flag(step, "print_stdout") {
-        cmd.stdout(Stdio::piped());
+    // `Command::output` captures whatever is not set here.
+    if !capture_stdout && flag(step, "print_stdout") {
+        cmd.stdout(Stdio::inherit());
     }
-    if step.get("suppress_stderr") == Some(&Value::Bool(true)) && !ctx.verbose {
-        cmd.stderr(Stdio::null());
+    if !flag(step, "suppress_stderr") || ctx.verbose {
+        cmd.stderr(Stdio::inherit());
     }
 
     let output = cmd.output().map_err(|e| {
@@ -1124,6 +1248,164 @@ mod tests {
             std::fs::read_to_string(cfg.prefix.join("etc/demo.cfg")).unwrap(),
             format!("root = {}\n", cfg.opt_record("demo").display())
         );
+    }
+
+    #[test]
+    fn globs_alternate_braces_like_ruby() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (cfg, formula, keg) = setup(tmp.path());
+        let ctx = StepContext::new(&cfg, &formula, &keg);
+        let man = cfg.prefix.join("lib/npm/man1");
+        std::fs::create_dir_all(&man).unwrap();
+        for page in ["npm.1", "npx.1", "package-lock.1", "other.1"] {
+            std::fs::write(man.join(page), page).unwrap();
+        }
+        run(
+            &ctx,
+            &steps(serde_json::json!([
+                {"type": "symlink", "force": true, "source_glob": true,
+                 "source": {"path": "{{HOMEBREW_PREFIX}}/lib/npm/man1/{npm,npx,package-}*"},
+                 "target": {"path": "{{HOMEBREW_PREFIX}}/share/man/man1"}},
+                {"type": "mkdir_p", "path": {"base": "var", "path": "guarded"},
+                 "guards": [{"condition": "if_exists",
+                             "path": "{{HOMEBREW_PREFIX}}/lib/{nope,npm/man1/npx.1}"}]}
+            ])),
+        )
+        .unwrap();
+        assert_eq!(
+            children(&cfg.prefix.join("share/man/man1"))
+                .iter()
+                .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+                .collect::<Vec<_>>(),
+            ["npm.1", "npx.1", "package-lock.1"]
+        );
+        assert!(cfg.prefix.join("var/guarded").is_dir());
+    }
+
+    #[test]
+    fn directory_links_are_relative() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (cfg, formula, keg) = setup(tmp.path());
+        let ctx = StepContext::new(&cfg, &formula, &keg);
+        std::fs::create_dir_all(keg.path.join("lib/pg/sub")).unwrap();
+        std::fs::write(keg.path.join("lib/pg/sub/a.dylib"), "a").unwrap();
+        std::fs::write(keg.path.join("bin/demo"), "d").unwrap();
+        run(
+            &ctx,
+            &steps(serde_json::json!([
+                {"type": "link_dir", "source": {"base": "prefix", "path": "lib/pg"},
+                 "target": {"base": "homebrew_prefix", "path": "lib/demo"}},
+                {"type": "link_children", "source": {"base": "prefix", "path": "bin"},
+                 "target": {"base": "homebrew_prefix", "path": "bin"}, "suffix": "-1"}
+            ])),
+        )
+        .unwrap();
+        let link = |path: &str| {
+            std::fs::read_link(cfg.prefix.join(path))
+                .unwrap()
+                .to_string_lossy()
+                .into_owned()
+        };
+        assert_eq!(
+            link("lib/demo/sub/a.dylib"),
+            "../../../Cellar/demo/1.2.3/lib/pg/sub/a.dylib"
+        );
+        assert_eq!(link("bin/demo-1"), "../Cellar/demo/1.2.3/bin/demo");
+    }
+
+    #[test]
+    fn inreplace_matches_like_ruby() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (cfg, formula, keg) = setup(tmp.path());
+        let ctx = StepContext::new(&cfg, &formula, &keg);
+        let path = cfg.prefix.join("etc/demo.cfg");
+        std::fs::write(&path, "a=1\nuser=x\nuser=y\n").unwrap();
+        let step = |before: &str, after: &str, skip_audit: bool| {
+            steps(serde_json::json!([{
+                "type": "inreplace", "path": {"base": "etc", "path": "demo.cfg"},
+                "regexp": true, "before": before, "after": after, "skip_audit": skip_audit
+            }]))
+        };
+        run(&ctx, &step("^(user)=.*", "\\1=$HOME", false)).unwrap();
+        let expected = "a=1\nuser=$HOME\nuser=$HOME\n";
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), expected);
+        // Nothing to replace is an error unless the step says otherwise.
+        run(&ctx, &step("absent", "x", true)).unwrap();
+        let err = run(&ctx, &step("absent", "x", false)).unwrap_err();
+        assert!(err.to_string().contains("inreplace failed"), "{err}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), expected);
+    }
+
+    #[test]
+    fn move_and_copy_keep_what_ruby_keeps() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (cfg, formula, keg) = setup(tmp.path());
+        let ctx = StepContext::new(&cfg, &formula, &keg);
+        let var = cfg.prefix.join("var");
+        for dir in ["from/www", "to/www", "src/npm", "dst/npm"] {
+            std::fs::create_dir_all(var.join(dir)).unwrap();
+        }
+        std::fs::write(var.join("to/www/mine"), "mine").unwrap();
+        std::fs::write(var.join("src/npm/new"), "new").unwrap();
+        std::fs::write(var.join("dst/npm/kept"), "kept").unwrap();
+        let one = |kind: &str, source: &str, target: &str, extra: serde_json::Value| {
+            let mut step = serde_json::json!({
+                "type": kind,
+                "source": {"base": "var", "path": source},
+                "target": {"base": "var", "path": target}
+            });
+            for (key, value) in extra.as_object().unwrap() {
+                step[key] = value.clone();
+            }
+            run(&ctx, &steps(serde_json::json!([step])))
+        };
+
+        // Without `overwrite` a directory is never replaced, and a missing
+        // source never costs the user the target.
+        assert!(one("move", "from/www", "to", serde_json::json!({})).is_err());
+        assert!(
+            one(
+                "move",
+                "missing",
+                "to/www/mine",
+                serde_json::json!({"overwrite": true})
+            )
+            .is_err()
+        );
+        assert!(var.join("to/www/mine").is_file());
+        one(
+            "move",
+            "from/www",
+            "to",
+            serde_json::json!({"overwrite": true}),
+        )
+        .unwrap();
+        assert!(!var.join("to/www/mine").exists());
+
+        one(
+            "copy",
+            "src/npm",
+            "dst",
+            serde_json::json!({"recursive": true}),
+        )
+        .unwrap();
+        assert!(var.join("dst/npm/new").is_file());
+        assert!(var.join("dst/npm/kept").is_file());
+    }
+
+    #[test]
+    fn runtime_set_ups_need_ruby() {
+        let need = |value| need_ruby(&steps(value));
+        assert!(need(serde_json::json!([{"type": "bootstrap_cpython"}])));
+        assert!(!need(serde_json::json!([{"type": "mkdir_p"}])));
+        let other = if cfg!(target_os = "macos") {
+            "linux"
+        } else {
+            "macos"
+        };
+        assert!(!need(serde_json::json!([{
+            "type": "configure_php", "guards": [{"condition": "on", "value": other}]
+        }])));
     }
 
     #[test]
