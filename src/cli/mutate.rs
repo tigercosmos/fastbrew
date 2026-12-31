@@ -318,10 +318,15 @@ pub fn upgrade(ctx: &Ctx, args: &UpgradeArgs) -> Result<()> {
             kind_of(args.formula, args.cask),
             Some("upgrade"),
         ) {
-            Ok((f, c)) => {
-                formulae.extend(f);
-                casks.extend(c);
+            // `to_resolved_formulae`: a bare name means what is installed by
+            // it, which may come from a tap that shadows homebrew/core.
+            Ok((f, _)) if !f.is_empty() => {
+                match crate::ops::outdated::resolve_named(&ctx.cfg, index, name) {
+                    Ok((formula, _)) => formulae.push(formula),
+                    Err(e) => unavailable.push(e),
+                }
             }
+            Ok((_, c)) => casks.extend(c),
             Err(e @ Error::NeedsDelegation { .. }) => return Err(e),
             Err(e) => unavailable.push(e),
         }

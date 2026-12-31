@@ -543,7 +543,10 @@ fn upgrades_jq_from_a_simulated_older_keg() {
     assert!(outdated.contains(old_version), "{outdated}");
 
     let dry = sb.ok(&["upgrade", "-n", "jq"]);
-    assert!(dry.contains("Would upgrade 1 outdated package:"), "{dry}");
+    assert!(
+        dry.contains("==> Would upgrade 1 requested outdated package\n"),
+        "{dry}"
+    );
     assert!(
         dry.contains(&format!("jq {old_version} -> {new_version}")),
         "{dry}"
@@ -560,18 +563,17 @@ fn upgrades_jq_from_a_simulated_older_keg() {
         refused.contains("Not upgrading 1 pinned package:"),
         "{refused}"
     );
-    assert!(refused.contains(&format!("jq {new_version}")), "{refused}");
-    assert!(sb.keg("jq", old_version).is_dir(), "{refused}");
-    // A bare `upgrade` only warns about it.
-    let warned = sb.ok(&["upgrade"]);
     assert!(
-        warned.contains("Warning: Not upgrading 1 pinned package:"),
-        "{warned}"
+        refused.contains(&format!("jq {old_version} -> {new_version}\n")),
+        "{refused}"
     );
+    assert!(sb.keg("jq", old_version).is_dir(), "{refused}");
+    // A bare `upgrade` only lists it.
+    let listed = sb.ok(&["upgrade"]);
+    assert!(listed.contains("==> 1 Pinned formula\n"), "{listed}");
     sb.ok(&["unpin", "jq"]);
 
     let out = sb.ok(&["upgrade", "jq"]);
-    assert!(out.contains("==> Upgrading 1 outdated package:"), "{out}");
     assert!(out.contains("==> Upgrading jq"), "{out}");
     assert!(
         out.contains(&format!("{old_version} -> {new_version}")),
@@ -582,9 +584,9 @@ fn upgrades_jq_from_a_simulated_older_keg() {
         !sb.keg("jq", old_version).exists(),
         "the old keg is cleaned up:\n{out}"
     );
-    assert!(out.contains("==> Running `brew cleanup jq`..."), "{out}");
+    assert!(out.contains("==> Cleanup\n"), "{out}");
     assert!(
-        out.contains("Disable this behaviour by setting `HOMEBREW_NO_INSTALL_CLEANUP=1`."),
+        out.contains("To skip automatic cleanup, set `HOMEBREW_NO_INSTALL_CLEANUP=1`."),
         "{out}"
     );
     assert_eq!(
@@ -605,7 +607,11 @@ fn autoremoves_orphaned_dependencies_and_cleans_the_cache() {
     }
     sb.ok(&["install", "jq"]);
     let jq_version = api_version(&sb, "jq");
-    sb.ok(&["uninstall", "jq"]);
+    // `uninstall` autoremoves by itself unless it is told not to.
+    let mut uninstall = sb.cmd();
+    uninstall.env("HOMEBREW_NO_AUTOREMOVE", "1");
+    let removed = uninstall.args(["uninstall", "jq"]).output().unwrap();
+    assert!(removed.status.success(), "{}", combined(&removed));
 
     let dry = sb.ok(&["autoremove", "-n"]);
     assert!(

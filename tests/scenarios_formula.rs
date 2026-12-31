@@ -470,37 +470,34 @@ fn the_upgrade_lifecycle_from_outdated_to_pinned_and_back() {
 
     let dry = ok(&sb, &["upgrade", "--dry-run"]);
     assert!(
-        dry.contains("==> Would upgrade 1 outdated package:"),
+        dry.contains("==> Would upgrade 1 outdated package\n"),
         "{dry}"
     );
     assert!(dry.contains(&format!("jq {old} -> {current}")), "{dry}");
     assert!(keg(&sb, "jq", &old).is_dir(), "a dry run writes nothing");
 
     // A pinned formula is skipped. Named explicitly it `ofail`s (exit 1);
-    // in a bare `upgrade` it is only a warning.
+    // a bare `upgrade` only lists it.
     ok(&sb, &["pin", "jq"]);
     assert!(sb.prefix.join("var/homebrew/pinned/jq").is_symlink());
-    // The heading and the name list go to stdout, the `ofail`/`opoo` line to
-    // stderr, so they are asserted separately.
     let refused = fails(&sb, &["upgrade", "jq"]);
-    assert!(refused.contains("==> No packages to upgrade"), "{refused}");
     assert!(
         refused.contains("Error: Not upgrading 1 pinned package:"),
         "{refused}"
     );
-    assert!(refused.contains(&format!("jq {current}")), "{refused}");
-    let warned = ok(&sb, &["upgrade"]);
     assert!(
-        warned.contains("Warning: Not upgrading 1 pinned package:"),
-        "a bare upgrade only warns:\n{warned}"
+        refused.contains(&format!("jq {old} -> {current}\n")),
+        "{refused}"
     );
-    assert!(warned.contains(&format!("jq {current}")), "{warned}");
+    let listed = ok(&sb, &["upgrade"]);
+    assert!(
+        listed.contains(&format!("==> 1 Pinned formula\njq {old} -> {current}\n")),
+        "a bare upgrade only lists it:\n{listed}"
+    );
     assert!(keg(&sb, "jq", &old).is_dir(), "the pinned keg is untouched");
     ok(&sb, &["unpin", "jq"]);
 
     let out = ok(&sb, &["upgrade", "jq"]);
-    assert!(out.contains("==> Upgrading 1 outdated package:"), "{out}");
-    assert!(out.contains(&format!("jq {old} -> {current}")), "{out}");
     assert!(out.contains("==> Upgrading jq\n"), "{out}");
     // `Upgrade.print_upgrade_message` joins the empty option list with a
     // space, so the version line ends with one.
@@ -603,9 +600,14 @@ fn removing_a_dependency_then_autoremoving_the_orphan() {
     assert!(keg(&sb, "oniguruma", &oniguruma_version).is_dir());
     assert_eq!(ok(&sb, &["missing"]), "", "the dependency is back");
 
-    // With both dependents gone the dependency is unneeded.
+    // With both dependents gone the dependency is unneeded. `uninstall` would
+    // take it along itself.
     ok(&sb, &["uninstall", "jq"]);
-    ok(&sb, &["uninstall", "bfs"]);
+    assert!(keg(&sb, "oniguruma", &oniguruma_version).is_dir());
+    let mut uninstall = sb.cmd();
+    uninstall.env("HOMEBREW_NO_AUTOREMOVE", "1");
+    let removed = uninstall.args(["uninstall", "bfs"]).output().unwrap();
+    assert!(removed.status.success(), "{}", combined(&removed));
     let dry = ok(&sb, &["autoremove", "--dry-run"]);
     assert!(
         dry.contains("==> Would autoremove 1 unneeded formula:"),
@@ -617,7 +619,8 @@ fn removing_a_dependency_then_autoremoving_the_orphan() {
         "a dry run removes nothing"
     );
 
-    let done = ok(&sb, &["autoremove"]);
+    ok(&sb, &["install", "jq"]);
+    let done = ok(&sb, &["uninstall", "jq"]);
     assert!(
         done.contains("==> Autoremoving 1 unneeded formula:"),
         "{done}"
@@ -799,7 +802,7 @@ fn cleanup_prunes_kegs_downloads_and_interrupted_staging_directories() {
     // not installed (`Cleanup.stale_formula?`), so hello's bottle stays.
     let scrub = ok(&sb, &["cleanup", "-s", "-n"]);
     assert!(
-        !scrub.lines().any(|l| l.contains("--hello--")),
+        !scrub.lines().any(|l| l.contains("/hello--")),
         "the installed version's download is kept:\n{scrub}"
     );
     // `--prune=<days>` skips the staleness check and goes by age alone, so
@@ -808,7 +811,7 @@ fn cleanup_prunes_kegs_downloads_and_interrupted_staging_directories() {
     assert!(
         prune
             .lines()
-            .any(|l| l.starts_with("Would remove: ") && l.contains("--hello--")),
+            .any(|l| l.starts_with("Would remove: ") && l.contains("/hello--")),
         "{prune}"
     );
 }
@@ -1139,7 +1142,7 @@ fn update_without_a_cached_api_file_and_no_network_fails() {
     let out = sb
         .cmd()
         .env("HOMEBREW_CACHE", empty.path())
-        .env("HOMEBREW_API_DOMAIN", "http://127.0.0.1:9")
+        .env("HTTPS_PROXY", "http://127.0.0.1:9")
         .arg("update")
         .output()
         .expect("run fastbrew");
@@ -1772,7 +1775,7 @@ end
     // Named alone, the tap's formula is what gets planned.
     let tapped = ok(&sb, &["install", "--dry-run", "review/fixture/jq"]);
     assert!(tapped.contains("==> Would install 1 formula:"), "{tapped}");
-    assert!(tapped.lines().any(|l| l.trim() == "jq"), "{tapped}");
+    assert!(tapped.contains("\nreview/fixture/jq 99.0\n"), "{tapped}");
     assert!(
         !tapped.contains("oniguruma"),
         "core jq's dependency must not appear:\n{tapped}"
