@@ -83,6 +83,8 @@ pub struct CaskDirs {
     pub zsh_completion: PathBuf,
     /// `$PREFIX/share/fish/vendor_completions.d`.
     pub fish_completion: PathBuf,
+    /// `$PREFIX/share/pwsh/completions`.
+    pub pwsh_completion: PathBuf,
 }
 
 impl CaskDirs {
@@ -158,6 +160,7 @@ impl CaskDirs {
             bash_completion: cfg.prefix.join("etc/bash_completion.d"),
             zsh_completion: cfg.prefix.join("share/zsh/site-functions"),
             fish_completion: cfg.prefix.join("share/fish/vendor_completions.d"),
+            pwsh_completion: cfg.prefix.join("share/pwsh/completions"),
         }
     }
 
@@ -330,6 +333,7 @@ impl CaskDirs {
             "bash_completion" => &self.bash_completion,
             "zsh_completion" => &self.zsh_completion,
             "fish_completion" => &self.fish_completion,
+            "pwsh_completion" => &self.pwsh_completion,
             _ => return None,
         };
         Some(path.as_path())

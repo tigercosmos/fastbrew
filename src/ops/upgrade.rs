@@ -21,8 +21,6 @@ pub struct UpgradeOptions {
     pub force: bool,
     pub quiet: bool,
     pub verbose: bool,
-    /// `--yes`: Homebrew skips the plan along with the prompt.
-    pub no_ask: bool,
     /// `--minimum-version`: leave a formula alone that is not below this.
     pub minimum_version: Option<String>,
 }
@@ -37,24 +35,27 @@ pub struct VersionChange {
     pub size: Option<String>,
 }
 
-/// Empty `roots` means everything outdated.
+/// The formulae one `upgrade` is about.
+pub struct FormulaPlan {
+    targets: Vec<(OutdatedFormula, VersionChange)>,
+}
+
+/// Work out what to upgrade and record it in `summary`. Empty `roots` means
+/// everything outdated, unless names were given.
 ///
 /// The entries are the ones the CLI resolved, so `upgrade user/repo/jq` keeps
 /// meaning the tap's formula. Racks that were not named resolve through their
 /// receipt's tap.
-pub fn upgrade_formulae(
+pub fn plan_formulae(
     cfg: &Config,
     index: &Index,
     roots: &[FormulaEntry],
     opts: &UpgradeOptions,
-) -> Result<()> {
+    summary: &mut Summary,
+) -> Result<FormulaPlan> {
     let named = !roots.is_empty();
-    // `ofail`ed blocks: Homebrew prints them and then exits 1. Collecting them
-    // lets fastbrew reproduce both the text and the exit status through one
-    // `Result`, without printing anything twice.
-    let mut failures: Vec<String> = Vec::new();
     let outdated = if named {
-        select_named(cfg, roots, opts, &mut failures)
+        select_named(cfg, roots, opts)
     } else {
         outdated::outdated_formulae(cfg, index)
     };
@@ -65,25 +66,29 @@ pub fn upgrade_formulae(
     // under its old name) hands the whole command over before any output or
     // any keg is touched. `brew upgrade` then derives the outdated set itself.
     // A dry run needs no bottle, exactly as Homebrew's does not.
-    let mut targets: Vec<&OutdatedFormula> = Vec::new();
-    for formula in &upgradeable {
+    let mut targets: Vec<(OutdatedFormula, VersionChange)> = Vec::new();
+    for formula in upgradeable {
         if !opts.dry_run {
             if formula.head {
-                return Err(delegate(formula, "was installed with `--HEAD`"));
+                return Err(delegate(&formula, "was installed with `--HEAD`"));
             }
             if let Some(old) = &formula.needs_migration {
-                return Err(delegate(formula, &format!("has to be migrated from {old}")));
+                return Err(delegate(
+                    &formula,
+                    &format!("has to be migrated from {old}"),
+                ));
             }
             match plan::require_bottle(cfg, &formula.entry) {
                 Ok(_) => {}
                 Err(e @ Error::NeedsDelegation { .. }) => return Err(e),
                 Err(e) => {
-                    failures.push(format!("{}: {e}", formula.name));
+                    output::ofail(&format!("{}: {e}", formula.name));
                     continue;
                 }
             }
         }
-        targets.push(formula);
+        let change = version_change(cfg, &formula);
+        targets.push((formula, change));
     }
 
     if named && !pinned.is_empty() {
@@ -95,52 +100,73 @@ pub fn upgrade_formulae(
             packages(pinned.len())
         ));
     }
-    let mut summary = Summary {
-        version_changes: targets.iter().map(|f| version_change(cfg, f)).collect(),
-        pinned: pinned.iter().map(|f| version_change(cfg, f)).collect(),
-        deprecated_or_disabled: targets
-            .iter()
-            .copied()
-            .chain(&pinned)
-            .filter_map(|f| {
-                let status = f.entry.deprecate_disable()?;
-                let kind = if status.disabled {
-                    "disabled"
-                } else {
-                    "deprecated"
-                };
-                Some(format!("{} ({kind})", f.name))
-            })
-            .collect(),
-        named,
-    };
-    // `UpgradeCmd#preview_upgrades`: with names given, Homebrew only shows the
-    // plan when it asks about packages that were not named.
-    let show_plan = opts.dry_run || !(opts.no_ask || named);
-    if opts.dry_run || !opts.no_ask {
-        let entries: Vec<FormulaEntry> = targets.iter().map(|f| f.entry.clone()).collect();
-        cleanup::preview_cleanup_after_install(cfg, index, &entries);
+    for formula in targets.iter().map(|(f, _)| f).chain(&pinned) {
+        match formula.entry.deprecate_disable() {
+            Some(status) if status.disabled => summary.disabled.push(formula.name.clone()),
+            Some(_) => summary.deprecated.push(formula.name.clone()),
+            None => {}
+        }
     }
-    if show_plan {
-        let bottles: Vec<_> = targets
-            .iter()
-            .map(|f| plan::bottle_for(cfg, &f.entry))
-            .collect();
-        let sizes = fetch::download_sizes(cfg, &bottles);
-        for (change, size) in summary.version_changes.iter_mut().zip(sizes) {
+    let pinned = pinned.iter().map(|f| version_change(cfg, f));
+    summary.pinned_formulae.extend(pinned);
+    summary
+        .planned
+        .extend(targets.iter().map(|(_, change)| change.clone()));
+    Ok(FormulaPlan { targets })
+}
+
+/// `UpgradeCmd#preview_upgrades` for formulae: what else the upgrade would
+/// install or remove. The sizes of the downloads go into the summary, which is
+/// what shows the formulae themselves.
+///
+/// Returns whether dependencies would change, which Homebrew asks about.
+pub fn preview_formulae(
+    cfg: &Config,
+    index: &Index,
+    plan: &FormulaPlan,
+    summary: &mut Summary,
+) -> bool {
+    let planned: Vec<String> = plan
+        .targets
+        .iter()
+        .map(|(f, _)| f.entry.full_name())
+        .collect();
+    let mut any = false;
+    let mut seen = std::collections::HashSet::new();
+    let mut dependencies: Vec<(plan::Action, VersionChange)> = Vec::new();
+    for (formula, _) in &plan.targets {
+        for (action, change) in install::dependency_changes(cfg, index, &formula.entry) {
+            any = true;
+            if !planned.contains(&change.name) && seen.insert(change.name.clone()) {
+                dependencies.push((action, change));
+            }
+        }
+    }
+    install::print_dependency_changes(dependencies, None);
+
+    let entries: Vec<FormulaEntry> = plan.targets.iter().map(|(f, _)| f.entry.clone()).collect();
+    cleanup::preview_cleanup_after_install(cfg, index, &entries);
+
+    let bottles: Vec<_> = entries.iter().map(|f| plan::bottle_for(cfg, f)).collect();
+    for (name, size) in planned.iter().zip(fetch::download_sizes(cfg, &bottles)) {
+        if let Some(change) = summary.planned.iter_mut().find(|c| c.name == *name) {
             change.size = size;
         }
-        summary.print("Would upgrade");
-        for change in &mut summary.version_changes {
-            change.size = None;
-        }
     }
-    if opts.dry_run {
-        return finish(failures);
-    }
+    any
+}
 
+/// Install the new versions. A failure is reported and does not stop the
+/// others. Returns what was upgraded, for the caller to clean up after.
+pub fn run_formulae(
+    cfg: &Config,
+    index: &Index,
+    plan: &FormulaPlan,
+    opts: &UpgradeOptions,
+    summary: &mut Summary,
+) -> Result<Vec<FormulaEntry>> {
     let mut upgraded = Vec::new();
-    for (formula, change) in targets.iter().zip(&summary.version_changes) {
+    for (formula, change) in &plan.targets {
         if !opts.quiet {
             output::ohai(&format!("Upgrading {}", formula.name));
             // `Upgrade.print_upgrade_message` joins the (empty) option list
@@ -164,28 +190,17 @@ pub fn upgrade_formulae(
             Mode { upgrade: true },
         );
         match result {
-            Ok(()) => upgraded.push(change.clone()),
+            Ok(()) => {
+                summary.done.push(change.clone());
+                upgraded.push(formula.entry.clone());
+            }
             // A dependency without a bottle surfaces here, past the root
             // check above: still the Ruby `brew`'s job, not an `ofail`.
             Err(e @ Error::NeedsDelegation { .. }) => return Err(e),
-            Err(e) => failures.push(format!("{}: {e}", formula.name)),
+            Err(e) => output::ofail(&format!("{}: {e}", formula.name)),
         }
     }
-
-    let entries: Vec<FormulaEntry> = targets.iter().map(|f| f.entry.clone()).collect();
-    cleanup::cleanup_after_install(cfg, index, &entries, &[]);
-
-    // `show_final_upgrade_summary`: what was done, once it was more than one
-    // package; the other sections only if the plan has not shown them.
-    if upgraded.len() >= 2 || !show_plan {
-        let several = upgraded.len() >= 2;
-        Summary {
-            version_changes: if several { upgraded } else { vec![] },
-            ..summary
-        }
-        .print("Upgraded");
-    }
-    finish(failures)
+    Ok(upgraded)
 }
 
 /// The formulae of the command line that are outdated. Each of the others gets
@@ -194,7 +209,6 @@ fn select_named(
     cfg: &Config,
     roots: &[FormulaEntry],
     opts: &UpgradeOptions,
-    failures: &mut Vec<String>,
 ) -> Vec<OutdatedFormula> {
     let mut out = Vec::new();
     for entry in roots {
@@ -205,7 +219,7 @@ fn select_named(
                 .into_iter()
                 .max_by(Keg::cmp_scheme_and_version);
             match newest {
-                None => failures.push(format!("{full_name} not installed")),
+                None => output::ofail(&format!("{full_name} not installed")),
                 Some(k) if !opts.quiet => {
                     output::opoo(&format!("{full_name} {} already installed", k.version));
                 }
@@ -260,52 +274,84 @@ fn version_change(cfg: &Config, formula: &OutdatedFormula) -> VersionChange {
     }
 }
 
-/// `UpgradeCmd::FinalUpgradeSummary` and `#show_final_upgrade_summary`.
-struct Summary {
-    version_changes: Vec<VersionChange>,
-    pinned: Vec<VersionChange>,
-    deprecated_or_disabled: Vec<String>,
-    named: bool,
+/// `UpgradeCmd::FinalUpgradeSummary`: what one `upgrade` is about, formulae and
+/// casks together.
+#[derive(Debug, Default)]
+pub struct Summary {
+    /// Whether packages were named on the command line.
+    pub named: bool,
+    pub planned: Vec<VersionChange>,
+    pub done: Vec<VersionChange>,
+    pub pinned_formulae: Vec<VersionChange>,
+    pub pinned_casks: Vec<VersionChange>,
+    pub deprecated: Vec<String>,
+    pub disabled: Vec<String>,
+    /// The sections already printed, which are not repeated.
+    shown: Vec<(String, Vec<String>)>,
 }
 
 impl Summary {
-    fn print(&self, action: &str) {
-        let count = self.version_changes.len();
+    pub fn new(named: bool) -> Summary {
+        Summary {
+            named,
+            ..Default::default()
+        }
+    }
+
+    /// `UpgradeCmd#show_final_upgrade_summary` for a plan.
+    pub fn show_plan(&mut self) {
+        let changes = self.planned.clone();
+        self.show("Would upgrade", &changes);
+    }
+
+    /// `UpgradeCmd#show_final_upgrade_summary` at the end: what was upgraded
+    /// only counts once `installed` packages are more than one.
+    pub fn show_result(&mut self, installed: usize) {
+        let changes = if installed >= 2 {
+            self.shown.clear();
+            self.done.clone()
+        } else {
+            vec![]
+        };
+        self.show("Upgraded", &changes);
+    }
+
+    fn show(&mut self, action: &str, changes: &[VersionChange]) {
+        let count = changes.len();
         let requested = if self.named { "requested " } else { "" };
-        section(
-            &format!("{action} {count} {requested}outdated {}", packages(count)),
-            &version_changes(&self.version_changes),
+        self.section(
+            format!("{action} {count} {requested}outdated {}", packages(count)),
+            version_changes(changes),
         );
-        let pinned = self.pinned.len();
-        section(
-            &pluralize("Pinned formula", pinned),
-            &version_changes(&self.pinned),
+        self.section(
+            pluralize("Pinned formula", self.pinned_formulae.len()),
+            version_changes(&self.pinned_formulae),
         );
-        let deprecated = self.deprecated_or_disabled.len();
-        section(
-            &format!(
-                "{deprecated} Deprecated or disabled {}",
-                packages(deprecated)
+        self.section(
+            pluralize("Pinned cask", self.pinned_casks.len()),
+            version_changes(&self.pinned_casks),
+        );
+        let deprecated = self.deprecated.iter().map(|n| format!("{n} (deprecated)"));
+        let disabled = self.disabled.iter().map(|n| format!("{n} (disabled)"));
+        let both: Vec<String> = deprecated.chain(disabled).collect();
+        self.section(
+            format!(
+                "{} Deprecated or disabled {}",
+                both.len(),
+                packages(both.len())
             ),
-            &self.deprecated_or_disabled,
+            both,
         );
     }
-}
 
-fn section(title: &str, lines: &[String]) {
-    if !lines.is_empty() {
-        output::ohai(title);
-        println!("{}", lines.join("\n"));
-    }
-}
-
-/// Turn the collected `ofail` blocks into one error, so they print exactly once
-/// and the command still exits 1.
-fn finish(failures: Vec<String>) -> Result<()> {
-    if failures.is_empty() {
-        Ok(())
-    } else {
-        Err(Error::user(failures.join("\n")))
+    fn section(&mut self, title: String, lines: Vec<String>) {
+        let section = (title, lines);
+        if section.1.is_empty() || self.shown.contains(&section) {
+            return;
+        }
+        output::ohai(&section.0);
+        println!("{}", section.1.join("\n"));
+        self.shown.push(section);
     }
 }
 
@@ -383,7 +429,7 @@ fn align_version_changes(changes: &[VersionChange], width: Option<usize>) -> Vec
 
 /// `Utils.pluralize("package", n)` without the count, which the headers above
 /// print themselves.
-fn packages(count: usize) -> &'static str {
+pub fn packages(count: usize) -> &'static str {
     if count == 1 { "package" } else { "packages" }
 }
 

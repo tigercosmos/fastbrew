@@ -220,10 +220,11 @@ pub fn update(cfg: &Config, force: bool, quiet: bool, auto: bool) -> Result<Upda
         .into_iter()
         .map(|o| o.name)
         .collect();
-    report.outdated_casks = crate::ops::outdated::outdated_casks(cfg, &index, None, false)?
-        .into_iter()
-        .map(|o| o.token)
-        .collect();
+    report.outdated_casks =
+        crate::ops::outdated::outdated_casks(cfg, &index, None, Default::default())?
+            .into_iter()
+            .map(|o| o.token)
+            .collect();
 
     let _ = std::fs::create_dir_all(cfg.cache_fastbrew());
     let _ = std::fs::write(last_check_marker(cfg), b"");

@@ -47,6 +47,18 @@ pub fn is_quiet() -> bool {
 /// aborting (`ofail`) still exits 1. `cli::run` reads this at the end.
 static FAILED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+static PACKAGES_INSTALLED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// `Messages#package_installed`: one more package was installed or upgraded.
+pub fn package_installed() {
+    PACKAGES_INSTALLED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// `Messages#package_count`: how many this process has installed so far.
+pub fn packages_installed() -> usize {
+    PACKAGES_INSTALLED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// `ofail`: print the error and remember that the command failed.
 pub fn ofail(msg: &str) {
     onoe(msg);

@@ -299,44 +299,17 @@ impl FormulaEntry {
     }
 
     /// The two stanzas resolved against today's date, or `None` when neither is
-    /// in effect yet. Port of `deprecate_disable/dsl.rb`.
-    ///
-    /// A `disable!` date that has not arrived only deprecates the formula, and
-    /// only when there is no `deprecate!` stanza to say when that happens.
+    /// in effect yet.
     pub fn deprecate_disable(&self) -> Option<DeprecateDisableStatus> {
         self.deprecate_disable_on(&today())
     }
 
     fn deprecate_disable_on(&self, today: &str) -> Option<DeprecateDisableStatus> {
-        let deprecate = self.deprecation();
-        let disable = self.disablement();
-        // Dates are `YYYY-MM-DD`, which sort like `Date`.
-        let arrived =
-            |stanza: &DeprecateDisable| stanza.date.as_deref().is_none_or(|date| date <= today);
-        let disabled = disable.as_ref().is_some_and(arrived);
-        let source = if disabled {
-            disable.as_ref()
-        } else if deprecate.is_some() {
-            deprecate.as_ref().filter(|stanza| arrived(stanza))
-        } else {
-            disable.as_ref()
-        }?;
-        let date = |stanza: &Option<DeprecateDisable>| stanza.as_ref().and_then(|s| s.date.clone());
-        let date_sentence = match (date(&disable), date(&deprecate)) {
-            (Some(date), _) if disabled => Some(format!(" It was disabled on {date}.")),
-            (Some(date), _) => Some(format!(" It will be disabled on {date}.")),
-            (None, Some(date)) => Some(plus_twelve_months(&date))
-                .filter(|date| date.as_str() >= today)
-                .map(|date| format!(" The estimated disable date is {date}.")),
-            (None, None) => None,
-        };
-        Some(DeprecateDisableStatus {
-            disabled,
-            because: source.because.clone().filter(|reason| !reason.is_empty()),
-            date_sentence,
-            replacement_formula: source.replacement_formula.clone(),
-            replacement_cask: source.replacement_cask.clone(),
-        })
+        DeprecateDisableStatus::resolve(
+            self.deprecate_args.as_ref(),
+            self.disable_args.as_ref(),
+            today,
+        )
     }
 
     pub fn has_service(&self) -> bool {
@@ -409,8 +382,51 @@ pub struct DeprecateDisableStatus {
     pub replacement_cask: Option<String>,
 }
 
+impl DeprecateDisableStatus {
+    /// Port of `deprecate_disable/dsl.rb`, which formulae and casks share:
+    /// `today` is `YYYY-MM-DD`.
+    ///
+    /// A `disable!` date that has not arrived only deprecates the package, and
+    /// only when there is no `deprecate!` stanza to say when that happens.
+    pub fn resolve(
+        deprecate_args: Option<&Value>,
+        disable_args: Option<&Value>,
+        today: &str,
+    ) -> Option<Self> {
+        let deprecate = deprecate_args.and_then(parse_deprecate);
+        let disable = disable_args.and_then(parse_deprecate);
+        // Dates are `YYYY-MM-DD`, which sort like `Date`.
+        let arrived =
+            |stanza: &DeprecateDisable| stanza.date.as_deref().is_none_or(|date| date <= today);
+        let disabled = disable.as_ref().is_some_and(arrived);
+        let source = if disabled {
+            disable.as_ref()
+        } else if deprecate.is_some() {
+            deprecate.as_ref().filter(|stanza| arrived(stanza))
+        } else {
+            disable.as_ref()
+        }?;
+        let date = |stanza: &Option<DeprecateDisable>| stanza.as_ref().and_then(|s| s.date.clone());
+        let date_sentence = match (date(&disable), date(&deprecate)) {
+            (Some(date), _) if disabled => Some(format!(" It was disabled on {date}.")),
+            (Some(date), _) => Some(format!(" It will be disabled on {date}.")),
+            (None, Some(date)) => Some(plus_twelve_months(&date))
+                .filter(|date| date.as_str() >= today)
+                .map(|date| format!(" The estimated disable date is {date}.")),
+            (None, None) => None,
+        };
+        Some(Self {
+            disabled,
+            because: source.because.clone().filter(|reason| !reason.is_empty()),
+            date_sentence,
+            replacement_formula: source.replacement_formula.clone(),
+            replacement_cask: source.replacement_cask.clone(),
+        })
+    }
+}
+
 /// Today as `YYYY-MM-DD`, which sorts like `Date`.
-fn today() -> String {
+pub fn today() -> String {
     chrono::Local::now()
         .date_naive()
         .format("%Y-%m-%d")

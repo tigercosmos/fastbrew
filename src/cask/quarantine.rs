@@ -9,9 +9,10 @@
 //! file so Gatekeeper still evaluates the app and it runs from the Caskroom
 //! instead of a randomized read-only mount.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::error::{Error, Result};
+use crate::output;
 
 /// `kLSQuarantineAgentNameKey` Homebrew registers downloads under.
 pub const AGENT_NAME: &str = "Homebrew Cask";
@@ -110,6 +111,252 @@ pub fn propagate(from: &Path, to: &Path) -> Result<()> {
         to.display(),
         failures.join("\n")
     )))
+}
+
+/// What the user had decided about the apps an upgrade replaces, so that the
+/// new version does not ask again (`Cask::Upgrade.quarantine_release_decision`).
+pub struct Approval {
+    apps: Vec<PriorApp>,
+}
+
+struct PriorApp {
+    /// The user approved the app, or it was never quarantined.
+    accepted: bool,
+    /// `Quarantine.signing_identity`: the designated requirement of its
+    /// signature.
+    identity: Option<String>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Decision {
+    Skip,
+    Release,
+    Unapproved,
+    SignerChanged,
+    SignerUnverified,
+}
+
+impl Approval {
+    /// Look at the installed apps before they are taken out.
+    pub fn of_apps(apps: &[PathBuf]) -> Approval {
+        let accepted: Vec<bool> = apps
+            .iter()
+            .map(|app| app.exists() && status(app).is_none_or(|s| user_approved_status(&s)))
+            .collect();
+        // Checking a signature reads the whole app, and one app that was not
+        // accepted already decides the question.
+        let all = accepted.iter().all(|a| *a);
+        Approval {
+            apps: apps
+                .iter()
+                .zip(accepted)
+                .map(|(app, accepted)| PriorApp {
+                    accepted,
+                    identity: all
+                        .then(|| signature::designated_requirement(app))
+                        .flatten(),
+                })
+                .collect(),
+        }
+    }
+
+    fn decide(&self, apps: &[PathBuf], matches: impl Fn(&Path, &str) -> Option<bool>) -> Decision {
+        if self.apps.is_empty() || self.apps.len() != apps.len() {
+            return Decision::Skip;
+        }
+        if !self.apps.iter().all(|prior| prior.accepted) {
+            return Decision::Unapproved;
+        }
+        for (prior, app) in self.apps.iter().zip(apps) {
+            let matched = prior
+                .identity
+                .as_deref()
+                .and_then(|identity| matches(app, identity));
+            match matched {
+                None => return Decision::SignerUnverified,
+                Some(false) => return Decision::SignerChanged,
+                Some(true) => {}
+            }
+        }
+        Decision::Release
+    }
+
+    /// Approve the new version when it comes from the same signer.
+    pub fn pass_on(&self, token: &str, apps: &[PathBuf], verbose: bool) {
+        match self.decide(apps, signature::matches) {
+            Decision::Skip => {}
+            Decision::Release => {
+                for app in apps {
+                    if inherit_user_approval(app).is_err() {
+                        output::opoo(&format!(
+                            "Homebrew couldn't inherit {token}'s quarantine approval so macOS may prompt at next launch."
+                        ));
+                    }
+                }
+            }
+            Decision::SignerChanged => output::opoo(&format!(
+                "{token}'s signer changed so macOS may prompt at next launch."
+            )),
+            Decision::SignerUnverified => output::opoo(&format!(
+                "Homebrew couldn't verify {token}'s signer so macOS may prompt at next launch."
+            )),
+            Decision::Unapproved if verbose => output::ohai(&format!(
+                "{token} wasn't quarantine approved so not approving now. macOS may prompt at next launch."
+            )),
+            Decision::Unapproved => {}
+        }
+    }
+}
+
+/// `Quarantine.inherit_user_approval!`: set the approval bit on the app and
+/// everything in it.
+fn inherit_user_approval(app: &Path) -> std::io::Result<()> {
+    let Some(attribute) = status(app) else {
+        return Ok(());
+    };
+    let flags = attribute.split(';').next().unwrap_or_default();
+    let approved = u64::from_str_radix(flags, 16).unwrap_or(0) | USER_APPROVED_FLAG;
+    let attribute = format!(
+        "{approved:0>width$x}{}",
+        &attribute[flags.len()..],
+        width = flags.len()
+    );
+    for path in std::iter::once(app.to_path_buf()).chain(staged_paths(app)) {
+        xattr::set(&path, QUARANTINE_ATTRIBUTE, attribute.as_bytes())?;
+    }
+    Ok(())
+}
+
+/// Code signatures (`OS::Mac::FFI::Security`).
+mod signature {
+    use std::ffi::{CString, c_char, c_void};
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::Path;
+
+    type Ref = *const c_void;
+
+    const UTF8: u32 = 0x0800_0100;
+    /// `kSecCSCheckAllArchitectures | kSecCSCheckNestedCode | kSecCSStrictValidate`.
+    const VALIDATION: u32 = 1 | (1 << 3) | (1 << 4);
+    /// `errSecCSReqFailed`: a valid signature by somebody else.
+    const REQUIREMENT_FAILED: i32 = -67050;
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFRelease(object: Ref);
+        fn CFURLCreateFromFileSystemRepresentation(
+            allocator: Ref,
+            path: *const u8,
+            length: isize,
+            directory: u8,
+        ) -> Ref;
+        fn CFStringCreateWithCString(allocator: Ref, text: *const c_char, encoding: u32) -> Ref;
+        fn CFStringGetLength(string: Ref) -> isize;
+        fn CFStringGetCString(string: Ref, buffer: *mut c_char, size: isize, encoding: u32) -> u8;
+    }
+
+    #[link(name = "Security", kind = "framework")]
+    unsafe extern "C" {
+        fn SecStaticCodeCreateWithPath(path: Ref, flags: u32, code: *mut Ref) -> i32;
+        fn SecCodeCopyDesignatedRequirement(code: Ref, flags: u32, requirement: *mut Ref) -> i32;
+        fn SecStaticCodeCheckValidity(code: Ref, flags: u32, requirement: Ref) -> i32;
+        fn SecRequirementCopyString(requirement: Ref, flags: u32, text: *mut Ref) -> i32;
+        fn SecRequirementCreateWithString(text: Ref, flags: u32, requirement: *mut Ref) -> i32;
+    }
+
+    /// A reference this module owns.
+    struct Owned(Ref);
+
+    impl Owned {
+        fn new(object: Ref) -> Option<Owned> {
+            (!object.is_null()).then_some(Owned(object))
+        }
+
+        /// The object a `Create` or `Copy` function returns through a pointer.
+        fn from_call(call: impl FnOnce(*mut Ref) -> i32) -> Option<Owned> {
+            let mut object: Ref = std::ptr::null();
+            if call(&raw mut object) != 0 {
+                return None;
+            }
+            Owned::new(object)
+        }
+
+        fn string(text: &str) -> Option<Owned> {
+            let text = CString::new(text).ok()?;
+            // SAFETY: `text` is a NUL-terminated string that outlives the call.
+            Owned::new(unsafe { CFStringCreateWithCString(std::ptr::null(), text.as_ptr(), UTF8) })
+        }
+
+        fn code(path: &Path) -> Option<Owned> {
+            let bytes = path.as_os_str().as_bytes();
+            // SAFETY: `bytes` is valid for the length passed.
+            let url = Owned::new(unsafe {
+                CFURLCreateFromFileSystemRepresentation(
+                    std::ptr::null(),
+                    bytes.as_ptr(),
+                    bytes.len() as isize,
+                    u8::from(path.is_dir()),
+                )
+            })?;
+            // SAFETY: `url` is live and `out` points at a reference to fill in.
+            Owned::from_call(|out| unsafe { SecStaticCodeCreateWithPath(url.0, 0, out) })
+        }
+
+        fn text(&self) -> Option<String> {
+            // SAFETY: `self` is a live CFString; four bytes hold any UTF-16
+            // unit in UTF-8, and one more the terminator.
+            unsafe {
+                let size = CFStringGetLength(self.0) * 4 + 1;
+                let mut buffer = vec![0u8; usize::try_from(size).ok()?];
+                if CFStringGetCString(self.0, buffer.as_mut_ptr().cast(), size, UTF8) == 0 {
+                    return None;
+                }
+                let end = buffer.iter().position(|b| *b == 0)?;
+                buffer.truncate(end);
+                String::from_utf8(buffer).ok()
+            }
+        }
+    }
+
+    impl Drop for Owned {
+        fn drop(&mut self) {
+            // SAFETY: the reference came from a create or copy function, so
+            // one retain is ours.
+            unsafe { CFRelease(self.0) };
+        }
+    }
+
+    /// `Security.designated_requirement`: what identifies the signer of a
+    /// validly signed app.
+    pub fn designated_requirement(app: &Path) -> Option<String> {
+        let code = Owned::code(app)?;
+        // SAFETY: every reference passed below is live.
+        unsafe {
+            let requirement =
+                Owned::from_call(|out| SecCodeCopyDesignatedRequirement(code.0, 0, out))?;
+            if SecStaticCodeCheckValidity(code.0, VALIDATION, requirement.0) != 0 {
+                return None;
+            }
+            Owned::from_call(|out| SecRequirementCopyString(requirement.0, 0, out))?.text()
+        }
+    }
+
+    /// `Security.requirement_match`: whether `app` is validly signed and meets
+    /// `requirement`; `None` when that cannot be told.
+    pub fn matches(app: &Path, requirement: &str) -> Option<bool> {
+        let code = Owned::code(app)?;
+        let text = Owned::string(requirement)?;
+        // SAFETY: every reference passed below is live.
+        unsafe {
+            let requirement =
+                Owned::from_call(|out| SecRequirementCreateWithString(text.0, 0, out))?;
+            match SecStaticCodeCheckValidity(code.0, VALIDATION, requirement.0) {
+                0 => Some(true),
+                REQUIREMENT_FAILED => Some(false),
+                _ => None,
+            }
+        }
+    }
 }
 
 /// The LaunchServices side of `OS::Mac::Cask::Quarantine.cask!`.
@@ -427,5 +674,68 @@ mod tests {
         );
         // The destination root itself is not touched, matching the Ruby glob.
         assert!(status(&staged).is_none());
+    }
+
+    fn approval(apps: &[(bool, Option<&str>)]) -> Approval {
+        Approval {
+            apps: apps
+                .iter()
+                .map(|(accepted, identity)| PriorApp {
+                    accepted: *accepted,
+                    identity: identity.map(str::to_string),
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn approval_passes_to_the_same_signer_only() {
+        let app = [PathBuf::from("/x/Demo.app")];
+        let decide = |prior: &[(bool, Option<&str>)], matched: Option<bool>| {
+            approval(prior).decide(&app, |_, _| matched)
+        };
+        let good = [(true, Some("anchor apple"))];
+        assert_eq!(decide(&good, Some(true)), Decision::Release);
+        assert_eq!(decide(&good, Some(false)), Decision::SignerChanged);
+        assert_eq!(decide(&good, None), Decision::SignerUnverified);
+        assert_eq!(
+            decide(&[(true, None)], Some(true)),
+            Decision::SignerUnverified
+        );
+        assert_eq!(decide(&[(false, None)], Some(true)), Decision::Unapproved);
+        // Another number of apps, or none, cannot be compared.
+        assert_eq!(decide(&[], Some(true)), Decision::Skip);
+        assert_eq!(decide(&[good[0], good[0]], Some(true)), Decision::Skip);
+    }
+
+    #[test]
+    fn reads_code_signatures() {
+        let ls = Path::new("/bin/ls");
+        let requirement = signature::designated_requirement(ls).unwrap();
+        assert!(requirement.contains("com.apple.ls"), "{requirement}");
+        assert_eq!(signature::matches(ls, &requirement), Some(true));
+        assert_eq!(
+            signature::matches(Path::new("/bin/cat"), &requirement),
+            Some(false)
+        );
+        let tmp = tempfile::tempdir().unwrap();
+        let unsigned = tmp.path().join("x");
+        std::fs::write(&unsigned, "x").unwrap();
+        assert_eq!(signature::designated_requirement(&unsigned), None);
+        assert_eq!(signature::matches(&unsigned, &requirement), None);
+    }
+
+    #[test]
+    fn approval_covers_the_whole_app() {
+        let tmp = tempfile::tempdir().unwrap();
+        let app = tmp.path().join("Demo.app");
+        std::fs::create_dir_all(app.join("Contents")).unwrap();
+        inherit_user_approval(&app).unwrap();
+        assert!(status(&app).is_none());
+        xattr::set(&app, QUARANTINE_ATTRIBUTE, b"0181;68b8c1a2;Homebrew;X").unwrap();
+        inherit_user_approval(&app).unwrap();
+        for path in [&app, &app.join("Contents")] {
+            assert_eq!(status(path).as_deref(), Some("01c1;68b8c1a2;Homebrew;X"));
+        }
     }
 }

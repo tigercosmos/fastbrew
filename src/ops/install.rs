@@ -57,6 +57,7 @@ pub struct Mode {
 pub fn pluralize(stem: &str, count: usize) -> String {
     let (stem, singular, plural) = match stem {
         "Pinned formula" => ("Pinned formula", "", "e"),
+        "Pinned cask" => ("Pinned cask", "", "s"),
         "formula" => ("formula", "", "e"),
         "dependency" => ("dependenc", "y", "ies"),
         other => (other, "", "s"),
@@ -212,6 +213,7 @@ pub fn install_formulae_with(
                 }
                 let (files, bytes) = keg::disk_usage(&item.keg(cfg).path);
                 println!("{}", summary_line(cfg, &item.keg(cfg).path, files, bytes));
+                output::package_installed();
             }
             Err(e) => {
                 output::onoe(&format!("{}: {e}", item.name()));
@@ -296,29 +298,57 @@ fn print_dry_run(cfg: &Config, plan: &Plan, opts: &InstallOptions) {
     }
 
     for root in &plan.roots {
-        let deps: Vec<&Item> = plan
+        let deps = plan
             .items
             .iter()
             .filter(|i| !i.requested && i.root == *root)
+            .map(|i| (i.action, version_change(cfg, i)))
             .collect();
-        if deps.is_empty() {
+        print_dependency_changes(deps, Some(root));
+    }
+}
+
+/// `Install.print_dry_run_dependency_summary`.
+pub fn print_dependency_changes(changes: Vec<(Action, VersionChange)>, root: Option<&str>) {
+    let (install, upgrade): (Vec<_>, Vec<_>) = changes
+        .into_iter()
+        .partition(|(action, _)| *action == Action::Install);
+    let suffix = root.map(|root| format!(" for {root}")).unwrap_or_default();
+    for (verb, group) in [("install", install), ("upgrade", upgrade)] {
+        if group.is_empty() {
             continue;
         }
-        for (verb, wanted) in [("install", Action::Install), ("upgrade", Action::Upgrade)] {
-            let group: Vec<VersionChange> = deps
-                .iter()
-                .filter(|i| i.action == wanted)
-                .map(|i| version_change(cfg, i))
-                .collect();
-            if group.is_empty() {
-                continue;
-            }
-            output::ohai(&format!(
-                "Would {verb} {} for {root}:",
-                pluralize("dependency", group.len())
-            ));
-            println!("{}", version_changes(&group).join("\n"));
-        }
+        let group: Vec<VersionChange> = group.into_iter().map(|(_, change)| change).collect();
+        output::ohai(&format!(
+            "Would {verb} {}{suffix}:",
+            pluralize("dependency", group.len())
+        ));
+        println!("{}", version_changes(&group).join("\n"));
+    }
+}
+
+/// `FormulaInstaller#compute_dependencies` for one formula that is about to be
+/// upgraded: the dependencies that would be installed or upgraded with it.
+/// What cannot be planned is left to the upgrade itself to report.
+pub fn dependency_changes(
+    cfg: &Config,
+    index: &Index,
+    formula: &FormulaEntry,
+) -> Vec<(Action, VersionChange)> {
+    let opts = InstallOptions {
+        quiet: true,
+        dry_run: true,
+        ..Default::default()
+    };
+    let roots = std::slice::from_ref(formula);
+    match build_plan(cfg, index, roots, &opts, Mode { upgrade: true }) {
+        Ok(plan) => plan
+            .items
+            .iter()
+            .filter(|i| !i.requested)
+            .map(|i| (i.action, version_change(cfg, i)))
+            .collect(),
+        Err(_) => vec![],
     }
 }
 

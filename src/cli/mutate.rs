@@ -8,13 +8,14 @@
 use clap::Args;
 
 use crate::cask::install::CaskInstallOptions;
+use crate::cask::upgrade::{self as cask_upgrade, Greedy};
 use crate::error::{Error, Result};
 use crate::keg::installed;
 use crate::ops::caveats;
 use crate::ops::cleanup::CleanupOptions;
 use crate::ops::install::InstallOptions;
 use crate::ops::uninstall::UninstallOptions;
-use crate::ops::upgrade::UpgradeOptions;
+use crate::ops::upgrade::{self, Summary, UpgradeOptions};
 use crate::output;
 use crate::resolve::{self, Kind};
 
@@ -117,6 +118,12 @@ pub struct InstallArgs {
     /// Quarantine a cask's download and staged files (the default).
     #[arg(long, conflicts_with = "no_quarantine")]
     pub quarantine: bool,
+    /// Install without marking the package as installed on request.
+    #[arg(long)]
+    pub as_dependency: bool,
+    /// Remove all files associated with a cask before reinstalling it.
+    #[arg(long)]
+    pub zap: bool,
     #[arg(long, value_name = "path")]
     pub appdir: Option<String>,
     #[arg(long, value_name = "path")]
@@ -153,7 +160,7 @@ pub fn install(ctx: &Ctx, args: &InstallArgs, reinstall: bool) -> Result<()> {
             quiet: ctx.quiet,
             verbose: ctx.verbose,
             reinstall,
-            on_request: true,
+            on_request: !args.as_dependency,
             build_from_source: args.build_from_source,
             head: args.head,
             keep_tmp: args.keep_tmp,
@@ -178,21 +185,27 @@ fn installed_cask_versions(ctx: &Ctx) -> Vec<(String, String)> {
         .collect()
 }
 
-/// The cask half of `Cleanup.install_clean!`: the casks whose installed version
-/// is another one than `before`, and the `named` ones.
+/// The casks whose installed version is another one than `before`, and the
+/// `named` ones.
+fn changed_casks(
+    ctx: &Ctx,
+    before: &[(String, String)],
+    named: &[crate::model::CaskEntry],
+) -> Vec<String> {
+    installed_cask_versions(ctx)
+        .into_iter()
+        .filter(|c| !before.contains(c) || named.iter().any(|n| n.token == c.0))
+        .map(|(token, _)| token)
+        .collect()
+}
+
+/// The cask half of `Cleanup.install_clean!`.
 fn clean_changed_casks(
     ctx: &Ctx,
     before: &[(String, String)],
     named: &[crate::model::CaskEntry],
 ) -> Result<()> {
-    if ctx.cfg.no_install_cleanup {
-        return Ok(());
-    }
-    let changed: Vec<String> = installed_cask_versions(ctx)
-        .into_iter()
-        .filter(|c| !before.contains(c) || named.iter().any(|n| n.token == c.0))
-        .map(|(token, _)| token)
-        .collect();
+    let changed = changed_casks(ctx, before, named);
     crate::ops::cleanup::cleanup_after_install(&ctx.cfg, ctx.index()?, &[], &changed);
     Ok(())
 }
@@ -208,20 +221,8 @@ fn cask_options(ctx: &Ctx, args: &InstallArgs, reinstall: bool) -> CaskInstallOp
     // `cask_options`: the switches come from the command line first, then
     // from `HOMEBREW_CASK_OPTS`.
     let env = &ctx.cfg.cask_opts;
-    let binaries = if args.binaries {
-        Some(true)
-    } else if args.no_binaries {
-        Some(false)
-    } else {
-        crate::cask::config::bool_flag(env, "binaries")
-    };
-    let quarantine = if args.quarantine {
-        Some(true)
-    } else if args.no_quarantine {
-        Some(false)
-    } else {
-        crate::cask::config::bool_flag(env, "quarantine")
-    };
+    let binaries = switch(ctx, args.binaries, args.no_binaries, "binaries");
+    let quarantine = switch(ctx, args.quarantine, args.no_quarantine, "quarantine");
     CaskInstallOptions {
         force: args.force,
         adopt: args.adopt,
@@ -234,11 +235,21 @@ fn cask_options(ctx: &Ctx, args: &InstallArgs, reinstall: bool) -> CaskInstallOp
         skip_binaries: binaries == Some(false),
         require_sha: args.require_sha
             || crate::cask::config::bool_flag(env, "require-sha").unwrap_or(false),
-        installed_as_dependency: false,
-        zap: false,
+        installed_as_dependency: args.as_dependency,
+        zap: args.zap,
         upgrade: false,
         dependency_chain: Vec::new(),
         no_quarantine: quarantine == Some(false),
+        no_quit: false,
+    }
+}
+
+/// A cask switch: the command line first, then `HOMEBREW_CASK_OPTS`.
+fn switch(ctx: &Ctx, on: bool, off: bool, name: &str) -> Option<bool> {
+    match (on, off) {
+        (true, _) => Some(true),
+        (_, true) => Some(false),
+        _ => crate::cask::config::bool_flag(&ctx.cfg.cask_opts, name),
     }
 }
 
@@ -286,6 +297,21 @@ pub struct UpgradeArgs {
     pub yes: bool,
     #[arg(long, hide = true, conflicts_with = "yes")]
     pub ask: bool,
+    /// Do not quit running cask applications.
+    #[arg(long)]
+    pub no_quit: bool,
+    /// Skip installing cask dependencies.
+    #[arg(long)]
+    pub skip_cask_deps: bool,
+    /// Require all casks to have a checksum.
+    #[arg(long)]
+    pub require_sha: bool,
+    /// Disable linking of a cask's helper executables.
+    #[arg(long)]
+    pub no_binaries: bool,
+    /// Enable linking of a cask's helper executables (the default).
+    #[arg(long, conflicts_with = "no_binaries")]
+    pub binaries: bool,
 }
 
 pub fn upgrade(ctx: &Ctx, args: &UpgradeArgs) -> Result<()> {
@@ -334,22 +360,29 @@ pub fn upgrade(ctx: &Ctx, args: &UpgradeArgs) -> Result<()> {
     let want_formulae = !args.cask || args.formula;
     let want_casks = !args.formula || args.cask;
 
+    let mut summary = Summary::new(!args.names.is_empty());
+    let no_ask = args.yes || crate::config::env_flag("HOMEBREW_NO_ASK");
+    // Homebrew asks before it goes on; fastbrew only shows what it would ask
+    // about.
+    let preview = args.dry_run || !no_ask;
+
+    let formula_opts = UpgradeOptions {
+        dry_run: args.dry_run,
+        force: args.force,
+        quiet: ctx.quiet,
+        verbose: ctx.verbose,
+        minimum_version: args.minimum_version.clone(),
+    };
+    let mut formula_plan = None;
+    let mut dependencies_change = false;
     if want_formulae && (args.names.is_empty() || !formulae.is_empty()) {
-        let opts = UpgradeOptions {
-            dry_run: args.dry_run,
-            force: args.force,
-            quiet: ctx.quiet,
-            verbose: ctx.verbose,
-            no_ask: args.yes || crate::config::env_flag("HOMEBREW_NO_ASK"),
-            minimum_version: args.minimum_version.clone(),
-        };
-        match crate::ops::upgrade::upgrade_formulae(&ctx.cfg, index, &formulae, &opts) {
-            Err(e @ Error::NeedsDelegation { .. }) => return Err(e),
-            // One failed formula does not keep the casks from upgrading.
-            Err(e) => output::ofail(&e.to_string()),
-            Ok(()) => {}
+        let plan = upgrade::plan_formulae(&ctx.cfg, index, &formulae, &formula_opts, &mut summary)?;
+        if preview {
+            dependencies_change = upgrade::preview_formulae(&ctx.cfg, index, &plan, &mut summary);
         }
+        formula_plan = Some(plan);
     }
+
     if let Some(minimum) = &args.minimum_version {
         casks.retain(|cask| {
             let below = crate::ops::outdated::cask_installed_below(&ctx.cfg, &cask.token, minimum);
@@ -362,35 +395,76 @@ pub fn upgrade(ctx: &Ctx, args: &UpgradeArgs) -> Result<()> {
             below
         });
     }
+    let quarantine = switch(ctx, args.quarantine, args.no_quarantine, "quarantine");
+    let binaries = switch(ctx, args.binaries, args.no_binaries, "binaries");
+    let cask_opts = CaskInstallOptions {
+        force: args.force,
+        dry_run: args.dry_run,
+        quiet: ctx.quiet,
+        verbose: ctx.verbose,
+        no_quarantine: quarantine == Some(false),
+        no_quit: args.no_quit || crate::config::env_flag("HOMEBREW_NO_UPGRADE_QUIT_CASKS"),
+        skip_cask_deps: args.skip_cask_deps,
+        require_sha: switch(ctx, args.require_sha, false, "require-sha") == Some(true),
+        skip_binaries: binaries == Some(false),
+        ..Default::default()
+    };
+    let mut cask_plan = Vec::new();
     if want_casks && (args.names.is_empty() || !casks.is_empty()) {
-        let quarantine = if args.quarantine {
-            Some(true)
-        } else if args.no_quarantine {
-            Some(false)
-        } else {
-            crate::cask::config::bool_flag(&ctx.cfg.cask_opts, "quarantine")
-        };
-        let opts = CaskInstallOptions {
-            force: args.force,
-            dry_run: args.dry_run,
-            quiet: ctx.quiet,
-            verbose: ctx.verbose,
-            no_quarantine: quarantine == Some(false),
-            ..Default::default()
-        };
-        let greedy = crate::cask::install::Greedy {
-            all: args.greedy || crate::config::env_flag("HOMEBREW_UPGRADE_GREEDY"),
+        let greedy = Greedy {
+            all: args.greedy,
             latest: args.greedy_latest,
             auto_updates: args.greedy_auto_updates,
         };
-        let before = installed_cask_versions(ctx);
-        crate::cask::install::upgrade_casks(&ctx.cfg, index, &casks, greedy, &opts)?;
-        clean_changed_casks(ctx, &before, &[])?;
+        match cask_upgrade::plan_casks(
+            &ctx.cfg,
+            index,
+            &casks,
+            greedy,
+            &cask_opts,
+            preview,
+            &mut summary,
+        ) {
+            Ok(plan) => cask_plan = plan,
+            // This does not keep the formulae from upgrading.
+            Err(e) => output::ofail(&e.to_string()),
+        }
+    }
+
+    // `Install.ask_prompt_needed?`: with names given, only a plan that goes
+    // beyond them.
+    let unasked = summary
+        .planned
+        .iter()
+        .any(|c| !args.names.contains(&c.name));
+    let beyond_names = args.names.is_empty() || dependencies_change || unasked;
+    if !args.dry_run && preview && !summary.planned.is_empty() && beyond_names {
+        summary.show_plan();
+    }
+
+    let before = output::packages_installed();
+    let mut upgraded = Vec::new();
+    let mut upgraded_casks = Vec::new();
+    if !args.dry_run {
+        if let Some(plan) = &formula_plan {
+            upgraded = upgrade::run_formulae(&ctx.cfg, index, plan, &formula_opts, &mut summary)?;
+        }
+        let versions = installed_cask_versions(ctx);
+        cask_upgrade::run_casks(&ctx.cfg, index, &cask_plan, &cask_opts, &mut summary);
+        upgraded_casks = changed_casks(ctx, &versions, &[]);
     }
     for error in unavailable {
         output::ofail(&error.to_string());
     }
+    if !args.dry_run {
+        crate::ops::cleanup::cleanup_after_install(&ctx.cfg, index, &upgraded, &upgraded_casks);
+    }
     crate::ops::cleanup::periodic_cleanup(&ctx.cfg, index, args.dry_run);
+    if args.dry_run {
+        summary.show_plan();
+    } else {
+        summary.show_result(output::packages_installed() - before);
+    }
     Ok(())
 }
 
@@ -446,6 +520,14 @@ pub fn uninstall(ctx: &Ctx, args: &UninstallArgs) -> Result<()> {
         dry_run: args.dry_run,
     };
     let cask_tokens: Vec<String> = casks.iter().map(|c| c.token.clone()).collect();
+    // `Cask::Uninstall.check_dependent_casks`; `uninstall_kegs` then refuses
+    // the formulae along with the casks.
+    if !args.ignore_dependencies
+        && let Some(message) =
+            crate::cask::uninstall::dependents_message(&ctx.cfg, index, &casks, &args.names)
+    {
+        return Err(Error::user(message));
+    }
     let removed = crate::ops::uninstall::uninstall_kegs(
         &ctx.cfg,
         index,
@@ -456,20 +538,25 @@ pub fn uninstall(ctx: &Ctx, args: &UninstallArgs) -> Result<()> {
     )?;
     // A pinned formula is skipped without stopping the others.
     let skipped = racks.iter().map(|(_, kegs)| kegs.len()).sum::<usize>() > removed.len();
+    let mut cask_failed = false;
     if !casks.is_empty() {
         let opts = crate::cask::uninstall::CaskUninstallOptions {
             zap: args.zap,
             force: args.force,
             dry_run: args.dry_run,
         };
-        crate::cask::uninstall::uninstall_casks(&ctx.cfg, &casks, opts)?;
+        if let Err(e) = crate::cask::uninstall::uninstall_casks(&ctx.cfg, &casks, opts) {
+            output::ofail(&e.to_string());
+            cask_failed = true;
+        }
     }
 
     if !args.dry_run {
         crate::ops::autoremove::warn_about_autoremove_variable();
     }
     let removes_something = !(removed.is_empty() && casks.is_empty());
-    if !ctx.cfg.no_autoremove() && (!args.dry_run || removes_something) {
+    // It removes nothing once something has failed, like Homebrew's.
+    if !ctx.cfg.no_autoremove() && !cask_failed && (!args.dry_run || removes_something) {
         // A dry run has to be told what would be gone by now.
         let (kegs, casks) = if args.dry_run {
             (removed, cask_tokens)

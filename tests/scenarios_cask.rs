@@ -593,10 +593,10 @@ fn installs_real_casks_end_to_end() {
     // --- installing again ------------------------------------------------
     let again = env.combined(&["install", "--cask", "rectangle"]);
     assert!(
-        again.contains("Not upgrading rectangle, the latest version is already installed"),
+        again.contains("Not upgrading rectangle, no newer app version was detected"),
         "{again}"
     );
-    // `--force` replaces it, leaving one staged version behind.
+    // `--force` is for files in the way, not for reinstalling.
     let out = env.run(&["install", "--cask", "--force", "rectangle"]);
     assert!(
         out.status.success(),
@@ -675,7 +675,23 @@ fn installs_real_casks_end_to_end() {
 
 /// Write the Caskroom records of an install of a *core* cask, so the outdated
 /// check can compare a stale version against the API without a download.
-fn fake_core_install(env: &Env, token: &str, version: &str) {
+///
+/// `app` is installed at the same version when the cask has one.
+fn fake_core_install(env: &Env, token: &str, app: Option<&str>, version: &str) {
+    let mut artifacts = serde_json::json!([]);
+    if let Some(app) = app {
+        artifacts = serde_json::json!([{"app": [app]}]);
+        let contents = env.appdir().join(app).join("Contents");
+        std::fs::create_dir_all(&contents).expect("mkdir app");
+        std::fs::write(
+            contents.join("Info.plist"),
+            format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\"><dict>\
+                 <key>CFBundleShortVersionString</key><string>{version}</string></dict></plist>\n"
+            ),
+        )
+        .expect("write Info.plist");
+    }
     let caskroom = env.caskroom(token);
     let stamped = caskroom
         .join(".metadata")
@@ -701,7 +717,7 @@ fn fake_core_install(env: &Env, token: &str, version: &str) {
             "homebrew_version": fastbrew::HOMEBREW_COMPAT_VERSION,
             "loaded_from_api": true,
             "installed_on_request": true,
-            "uninstall_artifacts": [],
+            "uninstall_artifacts": artifacts,
             "source": {"tap": "homebrew/cask", "version": version},
         })
         .to_string(),
@@ -731,21 +747,44 @@ fn outdated_casks_report_the_version_that_moved() {
     );
     let auto_current = index.cask(auto).and_then(|c| c.version).expect("versioned");
 
-    fake_core_install(&env, plain, "0.1");
-    fake_core_install(&env, auto, "0.1");
-
-    // Plain: the tokens, one per line.
+    fake_core_install(&env, plain, None, "0.1");
+    // `auto_updates` without an app to compare: only `--greedy` could tell,
+    // and Homebrew finds nothing to compare there either.
+    fake_core_install(&env, auto, None, "0.1");
     assert_eq!(env.stdout(&["outdated", "--cask"]), format!("{plain}\n"));
+    assert_eq!(
+        env.stdout(&["outdated", "--cask", "--greedy"]),
+        format!("{plain}\n")
+    );
 
+    // With the app, its own version counts, `--greedy` or not.
+    fake_core_install(&env, auto, Some("Rectangle.app"), "0.1");
+    let both = format!("{plain}\n{auto}\n");
+    assert_eq!(env.stdout(&["outdated", "--cask"]), both);
     // `--verbose`: `token (installed) != current`.
     assert_eq!(
         env.stdout(&["outdated", "--cask", "--verbose"]),
-        format!("{plain} (0.1) != {current}\n")
+        format!("{plain} (0.1) != {current}\n{auto} (0.1) != {auto_current}\n")
     );
+
+    // `HOMEBREW_NO_UPGRADE_AUTO_UPDATES_CASKS` leaves it to a greedy run.
+    let without = |args: &[&str]| {
+        let out = env
+            .cmd()
+            .env("HOMEBREW_NO_UPGRADE_AUTO_UPDATES_CASKS", "1")
+            .args(args)
+            .output()
+            .expect("run fastbrew");
+        support::strip_ansi(&String::from_utf8_lossy(&out.stdout))
+    };
+    assert_eq!(without(&["outdated", "--cask"]), format!("{plain}\n"));
+    for flag in ["--greedy", "--greedy-auto-updates"] {
+        assert_eq!(without(&["outdated", "--cask", flag]), both, "{flag}");
+    }
 
     // `--json`: `outdated_info`'s hash under the `casks` key.
     let doc: serde_json::Value =
-        serde_json::from_str(&env.stdout(&["outdated", "--cask", "--json"])).expect("json");
+        serde_json::from_str(&without(&["outdated", "--cask", "--json"])).expect("json");
     assert_eq!(doc["formulae"], serde_json::json!([]));
     assert_eq!(
         doc["casks"],
@@ -758,28 +797,14 @@ fn outdated_casks_report_the_version_that_moved() {
         }])
     );
 
-    // The auto-updating cask only shows up for a greedy run.
-    let greedy = env.stdout(&["outdated", "--cask", "--greedy"]);
-    assert!(greedy.lines().any(|l| l == auto), "{greedy}");
-    assert!(greedy.lines().any(|l| l == plain), "{greedy}");
-    assert_eq!(
-        env.stdout(&["outdated", "--cask", "--greedy", "--verbose"]),
-        format!("{plain} (0.1) != {current}\n{auto} (0.1) != {auto_current}\n")
-    );
-    assert_eq!(
-        env.stdout(&["outdated", "--cask", "--greedy-auto-updates"]),
-        greedy,
-        "`--greedy-auto-updates` covers exactly this case"
-    );
-
     // A pin is reported with the version it holds.
     assert!(env.run(&["pin", "--cask", plain]).status.success());
     assert_eq!(
-        env.stdout(&["outdated", "--cask", "--verbose"]),
+        without(&["outdated", "--cask", "--verbose"]),
         format!("{plain} (0.1) != {current} [pinned at 0.1]\n")
     );
     let doc: serde_json::Value =
-        serde_json::from_str(&env.stdout(&["outdated", "--cask", "--json"])).expect("json");
+        serde_json::from_str(&without(&["outdated", "--cask", "--json"])).expect("json");
     assert_eq!(doc["casks"][0]["pinned"], serde_json::json!(true));
     assert_eq!(doc["casks"][0]["pinned_version"], serde_json::json!("0.1"));
 }
@@ -907,14 +932,10 @@ fn require_sha_refuses_a_cask_without_a_checksum() {
     );
     assert!(!env.caskroom(token).exists(), "nothing may be staged");
 
-    // `--force` is Homebrew's escape hatch (`require_sha? && !force?`).
+    // `--force` does not lift it.
     let out = env.run(&["install", "--cask", "--require-sha", "--force", token]);
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let _ = env.run(&["uninstall", "--cask", token]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(!env.caskroom(token).exists(), "nothing may be staged");
 }
 
 /// `Cask::Installer#prelude` runs before anything is fetched: a macOS
@@ -973,13 +994,11 @@ fn requirements_and_conflicts_stop_the_install_before_staging() {
             "  deprecate! date: \"2020-01-01\", because: :discontinued\n",
         ),
     );
-    // `DeprecateDisable.message` with its first letter upcased, and the date
-    // in the past tense because it has passed.
+    // `DeprecateDisable.message` with its first letter upcased; the estimated
+    // disable date is long past, so it is left out.
     let info = env.stdout(&["info", "--cask", gone]);
     assert!(
-        info.contains(
-            "Deprecated because it is discontinued upstream! It was disabled on 2020-01-01.\n"
-        ),
+        info.contains("\nDeprecated because it is discontinued upstream.\n"),
         "{info}"
     );
     // A deprecation only warns; the install still happens.
@@ -991,7 +1010,7 @@ fn requirements_and_conflicts_stop_the_install_before_staging() {
     );
     assert!(
         support::strip_ansi(&String::from_utf8_lossy(&out.stderr)).contains(&format!(
-            "Warning: {gone} has been deprecated because it is discontinued upstream!"
+            "Warning: {gone} has been deprecated because it is discontinued upstream."
         )),
         "{}",
         String::from_utf8_lossy(&out.stderr)
@@ -1265,7 +1284,7 @@ fn a_latest_cask_revalidates_its_download_against_the_server() {
     let after_install = server.requests().len();
 
     // The container has not changed, but the check still has to ask.
-    let report = env.combined(&["upgrade", "--cask", token]);
+    let report = env.combined(&["upgrade", "--cask", "--dry-run", token]);
     assert!(
         report.contains(&format!(
             "Not upgrading {token}, the downloaded artifact has not changed"
@@ -1854,9 +1873,12 @@ fn a_cask_installs_the_formula_it_depends_on() {
     )
     .expect("json");
     assert_eq!(
-        receipt["runtime_dependencies"]["formula"],
-        serde_json::json!([{"full_name": "hello", "declared_directly": true}])
+        receipt["runtime_dependencies"]["formula"][0]["full_name"],
+        serde_json::json!("hello")
     );
+    let hello = &receipt["runtime_dependencies"]["formula"][0];
+    assert_eq!(hello["declared_directly"], serde_json::json!(true));
+    assert!(hello["pkg_version"].is_string(), "{hello}");
 
     // A second run sees the dependency installed and says nothing about it.
     let plan = env.combined(&["install", "--cask", "--dry-run", token]);
@@ -2018,7 +2040,8 @@ fn upgrading_a_formula_without_a_bottle_delegates() {
         String::from_utf8_lossy(&dry.stderr)
     );
     let stdout = support::strip_ansi(&String::from_utf8_lossy(&dry.stdout));
-    assert!(stdout.contains("scenario 0.9 -> 1.0"), "{stdout}");
+    // Without an opt link there is no version in use to upgrade from.
+    assert!(stdout.contains("\ntiger/local/scenario 1.0\n"), "{stdout}");
 
     for args in [&["upgrade", "scenario"][..], &["upgrade"][..]] {
         let out = env.run(args);
@@ -2729,7 +2752,7 @@ fn the_cask_lifecycle_from_install_to_uninstall() {
 
     let plan = env.combined(&["upgrade", "--cask", "--dry-run"]);
     assert!(
-        plan.contains("==> Would upgrade 1 outdated package:"),
+        plan.contains("==> Would upgrade 1 outdated package\n"),
         "{plan}"
     );
     assert!(
@@ -2745,17 +2768,28 @@ fn the_cask_lifecycle_from_install_to_uninstall() {
     // A pin holds it back, and says so.
     assert!(env.run(&["pin", "--cask", token]).status.success());
     let held = env.combined(&["upgrade", "--cask"]);
-    assert!(held.contains("Not upgrading 1 pinned package:"), "{held}");
     assert!(
-        held.contains(&format!("fixture/casks/{token} 1.0")),
+        held.contains(&format!(
+            "==> 1 Pinned cask\nfixture/casks/{token} 1.0 -> 2.0\n"
+        )),
         "{held}"
+    );
+    let refused = env.run(&["upgrade", "--cask", token]);
+    assert_eq!(refused.status.code(), Some(1));
+    let refused = String::from_utf8_lossy(&refused.stderr).into_owned();
+    assert!(
+        refused.contains("Error: Not upgrading 1 pinned package:"),
+        "{refused}"
     );
     assert_eq!(app_version(&env.appdir().join(app)), "1.0");
     assert!(env.run(&["unpin", "--cask", token]).status.success());
 
     // --- the real upgrade -------------------------------------------------
     let done = env.combined(&["upgrade", "--cask"]);
-    assert!(done.contains("==> Upgrading 1 outdated package:"), "{done}");
+    assert!(
+        done.contains(&format!("==> Upgrading {token}\n  1.0 -> 2.0\n")),
+        "{done}"
+    );
     assert_eq!(app_version(&env.appdir().join(app)), "2.0");
     assert_eq!(
         env.stdout(&["list", "--cask", "--versions"]),
@@ -2771,8 +2805,9 @@ fn the_cask_lifecycle_from_install_to_uninstall() {
     let again = env.combined(&["upgrade"]);
     assert_eq!(again, "", "nothing left to upgrade:\n{again}");
 
-    // Naming it reports why it is being skipped.
-    let named = env.combined(&["upgrade", "--cask", token]);
+    // Naming it does nothing either; a dry run says why.
+    assert_eq!(env.combined(&["upgrade", "--cask", token]), "");
+    let named = env.combined(&["upgrade", "--cask", "--dry-run", token]);
     assert!(
         named.contains(&format!(
             "Not upgrading {token}, the latest version is already installed"
@@ -2809,10 +2844,11 @@ fn the_cask_lifecycle_from_install_to_uninstall() {
     );
 }
 
-/// An `auto_updates` cask keeps itself current, so the sweep leaves it alone
-/// until the run is greedy; naming it is greedy by itself.
+/// The sweep replaces an `auto_updates` cask whose app is behind, unless
+/// `HOMEBREW_NO_UPGRADE_AUTO_UPDATES_CASKS` asks for a greedy run first;
+/// naming it is greedy by itself.
 #[test]
-fn auto_updates_casks_are_only_swept_up_when_greedy() {
+fn auto_updates_casks_are_swept_up_when_the_app_is_behind() {
     let env = env_or_skip!();
     let token = "fastbrew-auto-updates";
     let app = "FastbrewAutoUpdates.app";
@@ -2825,20 +2861,30 @@ fn auto_updates_casks_are_only_swept_up_when_greedy() {
         &app_cask_rb(token, "2.0", &url, &sha, app, "  auto_updates true\n"),
     );
 
-    // The sweep says nothing at all.
-    assert_eq!(env.combined(&["upgrade", "--cask", "--dry-run"]), "");
+    let sweep = |opt_out: bool, flags: &[&str]| {
+        let mut cmd = env.cmd();
+        if opt_out {
+            cmd.env("HOMEBREW_NO_UPGRADE_AUTO_UPDATES_CASKS", "1");
+        }
+        let out = cmd
+            .args(["upgrade", "--cask", "--dry-run"])
+            .args(flags)
+            .output()
+            .expect("run fastbrew");
+        support::strip_ansi(&format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        ))
+    };
+    let planned = format!("fixture/casks/{token} 1.0 -> 2.0");
+    assert!(sweep(false, &[]).contains(&planned));
     // `--greedy-latest` is for `version :latest` casks, not this one.
-    assert_eq!(
-        env.combined(&["upgrade", "--cask", "--dry-run", "--greedy-latest"]),
-        ""
-    );
-
+    assert_eq!(sweep(true, &[]), "");
+    assert_eq!(sweep(true, &["--greedy-latest"]), "");
     for flag in ["--greedy", "--greedy-auto-updates"] {
-        let plan = env.combined(&["upgrade", "--cask", "--dry-run", flag]);
-        assert!(
-            plan.contains(&format!("fixture/casks/{token} 1.0 -> 2.0")),
-            "{flag} has to pick it up:\n{plan}"
-        );
+        let plan = sweep(true, &[flag]);
+        assert!(plan.contains(&planned), "{flag} has to pick it up:\n{plan}");
     }
 
     // Naming the cask is greedy on its own (`outdated?(greedy: true)`).
@@ -2903,7 +2949,7 @@ fn latest_casks_need_greedy_latest_and_a_changed_download() {
         );
     }
     // Naming it reports Homebrew's `:latest` wording.
-    let named = env.combined(&["upgrade", "--cask", token]);
+    let named = env.combined(&["upgrade", "--cask", "--dry-run", token]);
     assert!(
         named.contains(&format!(
             "Not upgrading {token}, the downloaded artifact has not changed"
@@ -2924,63 +2970,32 @@ fn latest_casks_need_greedy_latest_and_a_changed_download() {
     let _ = env.run(&["uninstall", "--cask", token]);
 }
 
-/// Removing a staged version is as destructive as `uninstall --cask`, so
-/// `cleanup` takes the cask lock first and reports the cask it has to skip.
-/// The `<version>.upgrading` copy an interrupted upgrade rolls back to is the
-/// only surviving copy of the working app, so it is never a stale version.
+/// `Cleanup#cleanup_cask` is about downloads: what is in the Caskroom stays,
+/// be it the installed version, another one, or the `<version>.upgrading` copy
+/// an interrupted upgrade rolls back to.
 #[test]
-fn cask_cleanup_takes_the_lock_and_keeps_upgrade_backups() {
+fn cask_cleanup_leaves_the_caskroom_alone() {
     let env = env_or_skip!();
-    let token = "fastbrew-cleanup-lock";
-    let app = "FastbrewCleanupLock.app";
+    let token = "fastbrew-cleanup-caskroom";
+    let app = "FastbrewCleanupCaskroom.app";
     env.install_app_cask(token, app, "1.0", "");
     let caskroom = env.caskroom(token);
+    for version in ["0.9.upgrading", "0.8"] {
+        std::fs::create_dir_all(caskroom.join(version)).expect("mkdir a version");
+        std::fs::write(caskroom.join(version).join("staged"), "x").expect("write into it");
+    }
 
-    // What an interrupted upgrade leaves behind: the predecessor moved aside
-    // by `Installer#backup`, next to a staged version that really is gone.
-    let backup = caskroom.join("0.9.upgrading");
-    std::fs::create_dir_all(&backup).expect("mkdir the backup");
-    std::fs::write(backup.join("only-working-copy"), "previous app").expect("write the backup");
-    let stale = caskroom.join("0.8");
-    std::fs::create_dir_all(&stale).expect("mkdir the stale version");
-    std::fs::write(stale.join("staged"), "a version that is gone")
-        .expect("write the stale version");
-
-    // Another process is working on this cask: nothing in the Caskroom moves.
-    let held = fastbrew::keg::lock::lock_cask(&env.config(), token).expect("take the cask lock");
-    let report = env.combined(&["cleanup", token]);
-    assert!(
-        report.contains(&format!(
-            "A `brew` process has already locked {}",
-            caskroom.display()
-        )),
-        "a locked cask has to be reported and skipped:\n{report}"
-    );
-    assert!(
-        backup.join("only-working-copy").is_file(),
-        "the rollback copy was deleted under a held lock:\n{report}"
-    );
-    assert!(
-        stale.join("staged").is_file(),
-        "a locked cask's staged versions were swept:\n{report}"
-    );
-    drop(held);
-
-    // Unlocked, the stale version goes and the rollback copy stays.
-    let report = env.combined(&["cleanup", token]);
-    assert!(
-        !stale.exists(),
-        "the stale version survived an unlocked cleanup:\n{report}"
-    );
-    assert!(
-        backup.join("only-working-copy").is_file(),
-        "`.upgrading` is a backup, not a stale version:\n{report}"
-    );
-    assert!(
-        caskroom.join("1.0").is_dir(),
-        "the installed version was swept:\n{report}"
-    );
-    assert!(env.appdir().join(app).is_dir(), "the app was removed");
+    for args in [&["cleanup", token][..], &["cleanup"]] {
+        let report = env.combined(args);
+        for version in ["0.9.upgrading", "0.8"] {
+            assert!(
+                caskroom.join(version).join("staged").is_file(),
+                "{version} was swept:\n{report}"
+            );
+        }
+        assert!(caskroom.join("1.0").is_dir(), "{report}");
+        assert!(env.appdir().join(app).is_dir(), "the app was removed");
+    }
 }
 
 /// `pin`/`unpin` work on casks in Homebrew 6 (`Cask#pin`): a relative symlink
@@ -3324,20 +3339,15 @@ fn outdated_cask_follows_a_tap_casks_new_version() {
         env.stdout(&["outdated", "--cask", "--verbose"]),
         format!("{token} (1.0) != 2.0\n")
     );
-    // Naming it, qualified or bare, gives the same answer.
-    assert_eq!(
-        env.stdout(&[
-            "outdated",
-            "--cask",
-            "--verbose",
-            &format!("fixture/casks/{token}")
-        ]),
-        format!("{token} (1.0) != 2.0\n")
-    );
-    assert_eq!(
-        env.stdout(&["outdated", "--cask", "--verbose", token]),
-        format!("{token} (1.0) != 2.0\n")
-    );
+    // Naming it, qualified or bare, gives the same answer, and exit status 1.
+    for name in [&format!("fixture/casks/{token}"), token] {
+        let out = env.run(&["outdated", "--cask", "--verbose", name]);
+        assert_eq!(out.status.code(), Some(1));
+        assert_eq!(
+            support::strip_ansi(&String::from_utf8_lossy(&out.stdout)),
+            format!("{token} (1.0) != 2.0\n")
+        );
+    }
 
     let out = env.run(&["uninstall", "--cask", token]);
     assert!(

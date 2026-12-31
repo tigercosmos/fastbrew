@@ -89,6 +89,7 @@ fn from_extension(name: &str) -> Option<Container> {
         ".tar.lzma",
         ".txz",
         ".tar.xz",
+        ".tzst",
         ".tar.zst",
     ]) {
         return Some(Container::Tar);
@@ -274,6 +275,25 @@ fn plist_mount_points(stdout: &[u8]) -> Vec<PathBuf> {
         .collect()
 }
 
+/// `UnpackStrategy::Dmg#mount`'s error for an image `hdiutil` turned down.
+fn mount_error(image: &Path, stderr: &[u8]) -> Error {
+    let stderr = String::from_utf8_lossy(stderr);
+    if stderr.contains("There may be a problem with this disk image.")
+        && stderr.contains("hdiutil: attach canceled")
+    {
+        return Error::user(
+            "macOS refused to mount the disk image:\n\
+             Its filesystem may be damaged or inconsistent.\n\
+             Report this to the software vendor and request a corrected disk image.",
+        );
+    }
+    Error::user(format!(
+        "Failed to mount '{}': {}",
+        image.display(),
+        stderr.trim()
+    ))
+}
+
 fn extract_dmg(cfg: &Config, download: &Path, dest: &Path, verbose: bool) -> Result<()> {
     let mount_root = temp_dir(cfg, "homebrew-dmg")?;
 
@@ -298,11 +318,7 @@ fn extract_dmg(cfg: &Config, download: &Path, dest: &Path, verbose: bool) -> Res
         plist_mount_points(&first.stdout)
     } else {
         if first.stdout.is_empty() {
-            return Err(Error::user(format!(
-                "Failed to mount '{}': {}",
-                download.display(),
-                String::from_utf8_lossy(&first.stderr).trim()
-            )));
+            return Err(mount_error(download, &first.stderr));
         }
         // A EULA was printed instead of a plist: convert and attach the copy.
         let cdr = mount_root.path().join(
@@ -336,11 +352,7 @@ fn extract_dmg(cfg: &Config, download: &Path, dest: &Path, verbose: bool) -> Res
         };
         let second = attach(&cdr)?;
         if !second.status.success() {
-            return Err(Error::user(format!(
-                "Failed to mount '{}': {}",
-                download.display(),
-                String::from_utf8_lossy(&second.stderr).trim()
-            )));
+            return Err(mount_error(download, &second.stderr));
         }
         plist_mount_points(&second.stdout)
     };
@@ -605,6 +617,20 @@ mod tests {
         let unknown = tmp.path().join("binary");
         std::fs::write(&unknown, b"\x7fELF").unwrap();
         assert_eq!(detect_container(&unknown, None), Container::Naked);
+    }
+
+    #[test]
+    fn a_damaged_disk_image_is_the_vendors_to_fix() {
+        let message = |stderr: &str| mount_error(Path::new("x.dmg"), stderr.as_bytes()).to_string();
+        assert!(
+            message("There may be a problem with this disk image.\nhdiutil: attach canceled\n")
+                .starts_with("macOS refused to mount the disk image:\n")
+        );
+        assert_eq!(
+            message("hdiutil: attach canceled\n"),
+            "Failed to mount 'x.dmg': hdiutil: attach canceled"
+        );
+        assert_eq!(from_extension("a.tzst"), Some(Container::Tar));
     }
 
     #[test]

@@ -3,6 +3,7 @@
 //! Port of `Formula#outdated_kegs`, `MinimumVersion` and `Cask::Cask#outdated_version`.
 
 use crate::api::index::Index;
+use crate::cask::upgrade::Greedy;
 use crate::config::Config;
 use crate::error::{Error, Result};
 use crate::keg::{Keg, installed};
@@ -232,22 +233,11 @@ pub fn cask_installed_below(cfg: &Config, token: &str, minimum: &str) -> bool {
         .is_some_and(|installed| Version::new(&installed) < Version::new(minimum))
 }
 
-/// `Cask#disabled?`: `disable!` only deprecates until its date has come. A
-/// disabled cask is never outdated (`Cask#outdated?`).
-pub fn is_cask_disabled(cask: &crate::model::CaskEntry) -> bool {
-    let today = chrono::Local::now().format("%Y-%m-%d").to_string();
-    cask.disable_args.as_ref().is_some_and(|args| {
-        args.get(":date")
-            .and_then(serde_json::Value::as_str)
-            .is_none_or(|date| date <= today.as_str())
-    })
-}
-
 pub fn outdated_casks(
     cfg: &Config,
     index: &Index,
     names: Option<&[String]>,
-    greedy: bool,
+    greedy: Greedy,
 ) -> Result<Vec<OutdatedCask>> {
     let candidates: Vec<String> = match names {
         Some(n) if !n.is_empty() => n.to_vec(),
@@ -265,47 +255,54 @@ pub fn outdated_casks(
         let Some(installed_version) = installed_cask_version(cfg, &token) else {
             continue;
         };
+        let greedy = greedy.with_env(&token);
         // Core casks come straight from the index; a cask installed from a
         // tap is resolved through the tap recorded in its receipt, like
         // `Caskroom.casks` loading each installed cask.
-        let (current, is_latest, auto_updates) = match index.cask_index(&token) {
-            Some(i) if !requested.contains('/') => (
-                index.cask_version_at(i).to_string(),
-                index.cask_is_latest_at(i),
-                index.cask_auto_updates_at(i),
-            ),
-            _ => {
+        let from_index = index
+            .cask_index(&token)
+            .filter(|_| !requested.contains('/'));
+        if let Some(i) = from_index
+            && index.cask_version_at(i) == installed_version
+            && !index.cask_is_latest_at(i)
+        {
+            continue;
+        }
+        let entry = match from_index {
+            Some(i) => index.cask_at(i),
+            None => {
                 let reference = if requested.contains('/') {
                     requested.clone()
                 } else {
                     crate::deps::installed_cask_reference(cfg, &token)
                 };
-                match crate::resolve::resolve_cask(cfg, index, &reference) {
-                    Ok(entry) => (
-                        entry.version.clone().unwrap_or_default(),
-                        entry.is_latest(),
-                        entry.auto_updates,
-                    ),
-                    Err(_) => continue,
+                crate::resolve::resolve_cask(cfg, index, &reference).ok()
+            }
+        };
+        let Some(entry) = entry else {
+            continue;
+        };
+        let current = entry.version.clone().unwrap_or_default();
+        if current.is_empty() || crate::cask::install::is_disabled(&entry) {
+            continue;
+        }
+        let outdated = if entry.is_latest() {
+            // `version :latest` casks only count with `--greedy`; Homebrew then
+            // compares the download sha, which fastbrew cannot do offline.
+            greedy.latest()
+        } else {
+            match crate::cask::installed_cask(cfg, &token) {
+                Some(installed) => {
+                    crate::cask::upgrade::versioned_outdated(cfg, &entry, &installed, greedy)
+                }
+                // Nothing records what is installed: only the versions count.
+                None => {
+                    installed_version != current && (greedy.auto_updates() || !entry.auto_updates)
                 }
             }
         };
-        if current.is_empty() {
+        if !outdated {
             continue;
-        }
-        if is_latest {
-            // `version :latest` casks only count with `--greedy`; Homebrew then
-            // compares the download sha, which fastbrew cannot do offline.
-            if !greedy {
-                continue;
-            }
-        } else {
-            // An `auto_updates` cask updates itself, so it is only reported
-            // with `--greedy`.
-            let same = installed_version == current;
-            if same || (auto_updates && !greedy) {
-                continue;
-            }
         }
         out.push(OutdatedCask {
             token,
@@ -466,15 +463,5 @@ mod tests {
         std::os::unix::fs::symlink("../../../Cellar/jq/1.8.2", f.cfg.pinned_record("jq")).unwrap();
         assert_eq!(pinned_version(&f.cfg, "jq").as_deref(), Some("1.8.2"));
         assert_eq!(pinned_version(&f.cfg, "wget"), None);
-    }
-
-    #[test]
-    fn a_cask_is_disabled_from_its_date_on() {
-        let cask = |date: &str| {
-            serde_json::from_value(json!({"version": "1", "disable_args": {":date": date}}))
-                .unwrap()
-        };
-        assert!(is_cask_disabled(&cask("2020-01-01")));
-        assert!(!is_cask_disabled(&cask("2999-01-01")));
     }
 }

@@ -398,7 +398,7 @@ Keg-only text (Homebrew 7): `<name> is keg-only because <reason>.` / `It is not 
 
 ## 6. Casks
 
-Caskroom: `$PREFIX/Caskroom/<token>/<version>/` (staged files, with symlinks to moved artifacts), `$PREFIX/Caskroom/<token>/.metadata/<version>/<timestamp>/Casks/<token>.json`, `.metadata/config.json`, `.metadata/INSTALL_RECEIPT.json`. Timestamp format `%Y%m%d%H%M%S.%L` in UTC (e.g. `20250909173901.961`). The installed cask JSON is `{"url_specs": {"only_path": ..}}` (empty object when unset) plus `"artifacts": []` when the cask has no uninstall or zap artifacts.
+Caskroom: `$PREFIX/Caskroom/<token>/<version>/` (staged files, with symlinks to moved artifacts), `$PREFIX/Caskroom/<token>/.metadata/<version>/<timestamp>/Casks/<token>.json`, `.metadata/config.json`, `.metadata/INSTALL_RECEIPT.json`. Timestamp format `%Y%m%d%H%M%S.%L` in UTC (e.g. `20250909173901.961`). The installed cask JSON is `{"url_specs": {"only_path": ..}}` (empty object when unset) plus an `artifacts` list when the receipt cannot stand in for the whole cask: an empty one for a cask without uninstall or zap artifacts, and the full list (each with its resolved `target`) for an `auto_updates` app that also has artifacts the receipt leaves out (`Cask::Installer#save_caskfile`).
 
 Cask receipt (`INSTALL_RECEIPT.json`):
 
@@ -412,7 +412,16 @@ read both shapes, write the current one. `uninstall_artifacts` lists the
 artifacts that have an uninstall phase (plus `zap`) in v2 JSON form, with
 `$APPDIR`/`$HOMEBREW_PREFIX`/`$HOME` resolved but `~` left alone, and blank
 arguments dropped. `pkg`, `installer` and `generated_script` have no uninstall
-phase and are not listed. Difference from Homebrew: an artifact the install
+phase and are not listed. Symbols are written as plain strings, and
+`generate_completions_from_executable` always records `base_name`,
+`shell_parameter_format` and the resolved `shells`.
+
+For a cask from a tap, `loaded_from_api` is false, `source.path` is the `.rb`
+file and `source.tap_git_head` the tap's HEAD. An `auto_updates` cask with one
+app also gets `source.bundle_short_version` and `source.bundle_version`, the
+versions in the app's `Info.plist`, unless the app was adopted.
+`runtime_dependencies` lists the casks (`full_name`, `version`,
+`declared_directly`) and formulae the cask needs, recursively. Difference from Homebrew: an artifact the install
 skipped is not listed either, so a `--no-binaries` install records no `binary`
 or `command_wrapper` entry. Homebrew records them regardless and its uninstall
 then removes whatever symlink sits at the target; fastbrew records only what it
@@ -433,7 +442,15 @@ basename comes from `Content-Disposition` when the server sends one, else from
 the resolved URL. A checksum mismatch deletes the file and aborts with
 `SHA-256 mismatch` / `Expected:` / `  Actual:` / `    File:`.
 
-DMG: `hdiutil attach -plist -nobrowse -readonly -mountrandom <tmpdir> <dmg>` with stdin `qn\n` (declines EULA prompts); on failure convert with `hdiutil convert -format UDTO -o <x.cdr>` and attach that. Parse the plist `system-entities[].mount-point`. Copy contents with `ditto`, excluding `UnpackStrategy::Dmg::Bom::DMG_METADATA` (`.background`, `.com.apple.timemachine.donotpresent`, `.com.apple.timemachine.supported`, `.DocumentRevisions-V100`, `.DS_Store`, `.fseventsd`, `.MobileBackups`, `.Spotlight-V100`, `.TemporaryItems`, `.Trashes`, `.VolumeIcon.icns`, `.HFS+ Private Directory Data\r`, `.HFS+ Private Data\r`) and aliases to system directories such as `/Applications`, then `chmod u+w` and `hdiutil detach -force`. ZIP: `ditto -x -k --sequesterRsrc <zip> <dir>` (or `unzip`). Fonts are moved (not copied) into `fontdir`. App move: if the target exists and `--force` is absent, abort with `It seems there is already an App at '<target>'.`; `--adopt` accepts an identical existing app.
+DMG: `hdiutil attach -plist -nobrowse -readonly -mountrandom <tmpdir> <dmg>` with stdin `qn\n` (declines EULA prompts); on failure convert with `hdiutil convert -format UDTO -o <x.cdr>` and attach that. Parse the plist `system-entities[].mount-point`. Copy contents with `ditto`, excluding `UnpackStrategy::Dmg::Bom::DMG_METADATA` (`.background`, `.com.apple.timemachine.donotpresent`, `.com.apple.timemachine.supported`, `.DocumentRevisions-V100`, `.DS_Store`, `.fseventsd`, `.MobileBackups`, `.Spotlight-V100`, `.TemporaryItems`, `.Trashes`, `.VolumeIcon.icns`, `.HFS+ Private Directory Data\r`, `.HFS+ Private Data\r`) and aliases to system directories such as `/Applications`, then `chmod u+w` and `hdiutil detach -force`. An image `hdiutil` turns down as damaged fails with `macOS refused to mount the disk image:`. Homebrew switches to `diskutil image` on macOS 27.2 and falls back to `hdiutil`; fastbrew only uses `hdiutil`. ZIP: `ditto -x -k --sequesterRsrc <zip> <dir>` (or `unzip`). Fonts are moved (not copied) into `fontdir`. App move: if the target exists and `--force` is absent, abort with `It seems there is already an App at '<target>'.`; `--adopt` accepts an existing app with the same bundle versions, or the same contents. An upgrade or reinstall empties the old app and fills the same directory again, which keeps its Dock position and the permissions macOS granted it.
+
+`rename "<from>", "<to>"` stanzas run on the staged files, after quarantining
+and before any artifact. `<from>` may be a glob (first match), a missing one is
+no error, and neither path may leave the staged directory or cross a symlink.
+
+`command_wrapper` writes a read-only script to
+`Caskroom/<token>/<version>/.homebrew-command-wrappers/<name>` and links it
+into `$PREFIX/bin`.
 
 Quarantine (`Library/Homebrew/cask/quarantine.rb` and
 `extend/os/mac/cask/quarantine.rb`): after a download is fetched,
@@ -444,7 +461,7 @@ as the data URL and its `homepage` as the origin URL). macOS then writes
 `com.apple.quarantine` itself, as `<flags>;<hex time>;<agent>;<event uuid>`,
 and records the event in its quarantine database; a download that already has
 the attribute is left alone. Failing to write it is an error
-(`CaskQuarantineError`). Difference from Homebrew 6.0.22, which always
+(`CaskQuarantineError`). Difference from Homebrew, which always
 quarantines: fastbrew keeps the older `--no-quarantine` switch (also read from
 `HOMEBREW_CASK_OPTS`), which skips this step, and then nothing is propagated
 either. `--quarantine` turns it back on.
@@ -456,20 +473,54 @@ excluded, symlinks skipped, each made `u+w` first) after
 `toggle_no_translocation_bit` ORs `0x0100` into the first `;`-separated field
 and left-pads that field with zeroes to at least four hex digits
 (`0083;...` becomes `0183;...`). Bit `0x0040` is the separate user-approval
-flag that upgrades inherit; fastbrew does not set it. A staged file that
+flag. An upgrade sets it on the new app when the user had approved the old one
+and the new one satisfies the old one's designated requirement, that is, the
+same developer signed both; otherwise macOS asks again. A staged file that
 cannot be given the attribute fails the install
 (`CaskQuarantinePropagationError`).
 
-`info --cask` prints, after the homepage, `DeprecateDisable.message` with its
-first letter upcased (`Deprecated because it is discontinued upstream! It was
-disabled on <date>.`, the tense following whether the date has passed, the
-reason taken from `CASK_DEPRECATE_DISABLE_REASONS`), and after `From:` an
-`==> Requirements` section whose single `Required:` line lists
-`CaskDependent#requirements` in their order — the architectures
-(`x86_64 architecture`, with `:intel`/`:arm` normalised to their 64-bit
-names), then `macos`, then `maximum_macos`, each as
-`MacOSRequirement#display_s` spells it (`macOS >= 13`, `macOS == 13 / 14`, or
+`DeprecateDisable.message` is shared with formulae (`deprecate_disable/dsl.rb`):
+`disabled` wins over `deprecated`, a `disable!` date in the future only
+deprecates, and a `deprecate!` date in the future says nothing yet. The text is
+`<status> because it <reason>.`, then `It was disabled on <date>.`, `It will be
+disabled on <date>.` or, without a disable date, `The estimated disable date is
+<deprecation date + 12 months>.` while that is not past, then
+`Replacement:` and `  brew install --cask <token>` on lines of their own. The
+reasons come from `CASK_DEPRECATE_DISABLE_REASONS`. `info --cask` prints it
+after the homepage with its first letter upcased; `install` warns
+`<token> has been <message>`, or fails with `Cask '<token>' has been <message>`
+when the cask is disabled.
+
+`info --cask` also prints an `==> Requirements` section whose single
+`Required:` line lists `CaskDependent#requirements` in their order: the
+architectures (`x86_64 architecture`, with `:intel`/`:arm` normalised to their
+64-bit names), then `Linux`, `macos` and `maximum_macos`, the last two as
+`MacOSRequirement#display_s` spells them (`macOS >= 13`, `macOS == 13 / 14`, or
 a bare `macOS` when no version is given).
+
+Before anything is fetched, `install` checks in this order: conflicts
+(`conflicts_with cask:`), deprecation, then requirements. A cask that needs
+Linux, has nothing to install on macOS, or needs `sudo` when
+`HOMEBREW_NO_SUDO` is set is refused there. `--require-sha` refuses
+`sha256 :no_check` even with `--force`.
+
+The `requires_rosetta` caveat only shows on Apple Silicon without
+`/Library/Apple/usr/libexec/oah/libRosettaRuntime`. The caveats of all casks in
+a run come at its end, under one `==> Caveats` heading with a `==> <token>`
+line each.
+
+An `auto_updates` cask with exactly one app is outdated when the app itself is
+older than the cask: `Cask#auto_updates_bundle_outdated?` compares the versions
+in `Info.plist`, not the one in the Caskroom, so `--greedy` makes no
+difference. `HOMEBREW_NO_UPGRADE_AUTO_UPDATES_CASKS` leaves these casks to a
+greedy run. Any other `auto_updates` cask still needs `--greedy`,
+`--greedy-auto-updates`, `HOMEBREW_UPGRADE_GREEDY` or its token in
+`HOMEBREW_UPGRADE_GREEDY_CASKS`. When `upgrade` finds that the app has updated
+itself past the recorded version, it moves the records along
+(`Installer#refresh_self_update`): the staged directory, the metadata, the
+receipt and the prefix symlinks, never the app. Disabled casks are neither
+outdated nor upgraded. `upgrade --cask <token>` for a current cask prints
+nothing; with `--dry-run` it says `Not upgrading <token>, <reason>`.
 
 A `version :latest` cask carries no version to compare, so
 `Cask#outdated_download_sha?` compares the container's sha256 with
@@ -487,21 +538,34 @@ Pinning a cask (`brew pin --cask`, Homebrew 6) is a relative symlink
 (`Cask#pin`). `pinned?` needs it to resolve, `pinned_version` is the basename
 it points at, and `unpin` drops it even when it dangles. `Cask::Upgrade` never
 upgrades a pinned cask and reports `Not upgrading N pinned package(s):`
-followed by `<full_name> <installed_version>` — `ofail` when casks were named,
+followed by `<full_name> <installed_version> -> <new version>` — `ofail` when casks were named,
 `opoo` for the sweep. `outdated --verbose` appends `[pinned at <version>]`.
 Pinning a cask with `auto_updates true` warns that it may update itself
 anyway.
 
 Uninstall directives run in `AbstractUninstall::ORDERED_DIRECTIVES` order:
 `early_script`, `launchctl`, `quit`, `signal`, `login_item`, `kext`, `script`,
-`pkgutil`, `delete`, `trash`, `rmdir`. `uninstall` runs all but `rmdir`, then
-`rmdir` in a post phase; `zap` runs all of them. `quit` is skipped unless the
+`pkgutil`, `delete`, `trash`, `rmdir`. `rmdir` waits until the other artifacts
+are gone. `delete` and `trash` refuse relative paths, paths with `.` or `..`,
+and everything on macOS's own list (`MacOS.undeletable?`). `quit` is skipped unless the
 application is already running, otherwise AppleScript would launch it. macOS
 Homebrew trashes through `NSFileManager#trashItemAtURL`; fastbrew moves the
-path into `~/.Trash`, uniquifying the name.
+path into `~/.Trash`, uniquifying the name. Difference from Homebrew: `delete`
+removes what it can as the user and uses `sudo` only for what is left, where
+Homebrew always uses `sudo`.
 
-Replacing an installed version (`upgrade`, `reinstall`, `install --force`, and
-the automatic upgrade `install` does for an outdated cask) follows
+`uninstall` keeps the records until every artifact is out: the first failure
+stops it, with `--force` too, so it can be tried again. Then the receipt, the
+download checksum and `config.json` go, then the staged files; `--force`
+removes the rest of `Caskroom/<token>` as well. The artifacts come from the
+receipt, and an empty list there means that nothing was installed. A pinned
+cask is skipped with an error unless `--force` is given. A cask another
+installed cask depends on is refused without `--ignore-dependencies`. Several
+failures are reported together under `Problems with multiple casks:`.
+
+Replacing an installed version (`upgrade`, `reinstall`, and the automatic
+upgrade `install` does for an outdated cask; `install --force` is no reinstall
+and leaves a current cask alone) follows
 `Cask::Upgrade.upgrade_cask`: fetch and verify the new container first, move the
 predecessor's artifacts back into its staged directory, rename
 `Caskroom/<token>/<version>` to `<version>.upgrading` and
@@ -509,7 +573,12 @@ predecessor's artifacts back into its staged directory, rename
 install the new version, then delete both backups
 (`#purge_backed_up_versioned_files`). Any failure after the rename restores them
 and reinstalls the predecessor's artifacts (`#restore_backup`,
-`#revert_upgrade`), so a failed upgrade leaves the working version installed. A
+`#revert_upgrade`), so a failed upgrade leaves the working version installed.
+An upgrade reopens the apps its `quit` directives closed, unless `--no-quit` or
+`HOMEBREW_NO_UPGRADE_QUIT_CASKS` kept them open. Differences from Homebrew: the
+backup also covers `reinstall` and a predecessor that fails to uninstall, the
+receipt and `config.json` are restored with it, and `reinstall` therefore
+prints `Purging files` last. A
 `.upgrading` directory is a version in flight, not an installed one, and is
 skipped when discovering installed casks.
 
@@ -523,10 +592,11 @@ all, even when it is outdated. `upgrade --cask` prints
 `==> Would upgrade N outdated packages:` (`Cask::Upgrade.show_upgrade_summary`)
 followed by `<full name> <old> -> <new>` per cask. `brew reinstall` has no
 `--dry-run` switch, so fastbrew's `reinstall --cask -n` wording is its own.
-Homebrew's `brew uninstall` has no `--dry-run` switch, so fastbrew's cask wording
-is its own: `==> Would uninstall Cask <token>`, `Would remove <kind> '<path>'`
-per artifact, then `==> Would purge files for version <version> of Cask <token>`
-(`==> Would remove all staged versions of Cask '<token>'` under `--zap`).
+`uninstall --cask --dry-run`
+prints `Would uninstall Cask <token>`, under `--zap` too.
+
+In a sandbox run (`FASTBREW_REQUIRE_SANDBOX`) fastbrew never uses `sudo`,
+AppleScript or `launchctl`.
 
 ## 7. Services
 
@@ -642,7 +712,9 @@ Homebrew merges the manifest's `sh.brew.sbom.supplement` into it.
 formula disabled, which wins over any deprecation: installing is refused unless
 `--force` is given. Before that date it only deprecates, and only when there is
 no `deprecate!` stanza; a `deprecate!` with a future date does nothing yet. A
-deprecated formula installs with a warning. The sentence after the reason is
+deprecated formula installs with a warning. DIFFERENCE: `install --dry-run`
+of a disabled formula is refused too; Homebrew prints the plan and refuses only
+the real install. The sentence after the reason is
 `It was disabled on <date>.`, `It will be disabled on <date>.`, or, when only
 `deprecate!` gives a date, `The estimated disable date is <date>.` (twelve
 months later, left out once that has passed). The title's `stable <version>` is the spec's version, never
@@ -696,9 +768,11 @@ the Ruby `brew`. `upgrade` prints its plan as `==> Would upgrade 2 outdated
 packages` (`1 requested outdated package` with names given), one
 `name  old -> new` line each in columns (`Formatter.version_changes`), then
 `==> 1 Pinned formula` and `==> 1 Deprecated or disabled package` sections;
-`==> Upgraded 2 outdated packages` follows once two or more were upgraded. The
-plan is only printed by `--dry-run` and by a bare `upgrade` without `--yes`.
-DIFFERENCE: Homebrew asks before it goes on when the plan holds packages that
+`==> Upgraded 2 outdated packages` ends the run once two or more packages,
+dependencies included, were installed. Formulae and casks share both lists. The
+plan is printed by `--dry-run`, and, unless `--yes` or `HOMEBREW_NO_ASK` is
+given, by an upgrade that goes beyond the names on the command line (a bare
+`upgrade`, or one that changes dependencies). DIFFERENCE: Homebrew asks before it goes on when the plan holds packages that
 were not named, if both ends are a terminal; fastbrew never asks. DIFFERENCE:
 `upgrade <formula>` does not upgrade the outdated dependents of `<formula>`,
 nor reinstall those with broken linkage; a bare `upgrade` upgrades them like
@@ -752,12 +826,12 @@ text and make the command exit 1 without any extra line.
 `HOMEBREW_NO_EMOJI`, `HOMEBREW_NO_COLOR`, `HOMEBREW_COLOR`, `NO_COLOR`,
 `HOMEBREW_AUTO_UPDATE_QUIET`,
 `HOMEBREW_NO_ENV_HINTS`, `HOMEBREW_VERBOSE`, `HOMEBREW_DEBUG`,
-`HOMEBREW_CASK_OPTS`, `HOMEBREW_DOWNLOAD_CONCURRENCY`,
-`HOMEBREW_CLEANUP_MAX_AGE_DAYS` (default 120),
+`HOMEBREW_CASK_OPTS`, `HOMEBREW_NO_SUDO`, `HOMEBREW_UPGRADE_GREEDY`,
+`HOMEBREW_UPGRADE_GREEDY_CASKS`, `HOMEBREW_NO_UPGRADE_AUTO_UPDATES_CASKS`,
+`HOMEBREW_NO_UPGRADE_QUIT_CASKS`, `HOMEBREW_NO_ASK`,
+`HOMEBREW_DOWNLOAD_CONCURRENCY`, `HOMEBREW_CLEANUP_MAX_AGE_DAYS` (default 120),
 `HOMEBREW_CLEANUP_PERIODIC_FULL_DAYS` (default 30),
-`HOMEBREW_NO_CLEANUP_FORMULAE`, `HOMEBREW_NO_AUTOREMOVE`,
-`HOMEBREW_NO_ASK`, `HOMEBREW_UPGRADE_GREEDY`,
-`HOMEBREW_UPGRADE_GREEDY_CASKS` (`outdated` only), `HOMEBREW_CURL_RETRIES`,
+`HOMEBREW_NO_CLEANUP_FORMULAE`, `HOMEBREW_NO_AUTOREMOVE`, `HOMEBREW_CURL_RETRIES`,
 `HOMEBREW_NO_ANALYTICS` (fastbrew never sends analytics), `HOMEBREW_BAT`
 (ignored), `HOMEBREW_INSTALL_BADGE`.
 

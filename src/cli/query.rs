@@ -190,7 +190,7 @@ fn cask_json(ctx: &Ctx, cask: &CaskEntry) -> Result<Value> {
         &ctx.cfg,
         index,
         Some(std::slice::from_ref(&cask.token)),
-        false,
+        Default::default(),
     )?
     .is_empty();
     map.insert("outdated".into(), Value::Bool(outdated));
@@ -1377,7 +1377,13 @@ pub fn outdated(ctx: &Ctx, args: &OutdatedArgs) -> Result<()> {
             })
             .collect()
     } else {
-        outdated_casks(ctx, args, &named_casks)?
+        // `HOMEBREW_UPGRADE_GREEDY[_CASKS]` add to these.
+        let greedy = crate::cask::upgrade::Greedy {
+            all: args.greedy,
+            latest: args.greedy_latest,
+            auto_updates: args.greedy_auto_updates,
+        };
+        outdated_ops::outdated_casks(&ctx.cfg, index, Some(&named_casks), greedy)?
     };
 
     let verbose = (output::stdout_is_tty() || ctx.verbose) && !ctx.quiet;
@@ -1447,33 +1453,6 @@ pub fn outdated(ctx: &Ctx, args: &OutdatedArgs) -> Result<()> {
         }
     }
     Ok(())
-}
-
-/// Outdated casks among `names`, or among everything installed.
-///
-/// `Cask#outdated_version` splits the greedy switches: a `version :latest` cask
-/// needs `--greedy-latest`, an `auto_updates` one `--greedy-auto-updates`, and
-/// `--greedy` or `HOMEBREW_UPGRADE_GREEDY` covers both, as does naming the cask
-/// in `HOMEBREW_UPGRADE_GREEDY_CASKS`.
-fn outdated_casks(
-    ctx: &Ctx,
-    args: &OutdatedArgs,
-    names: &[String],
-) -> Result<Vec<outdated_ops::OutdatedCask>> {
-    let index = ctx.index()?;
-    let greedy = args.greedy || crate::config::env_flag("HOMEBREW_UPGRADE_GREEDY");
-    let greedy_casks = std::env::var("HOMEBREW_UPGRADE_GREEDY_CASKS").unwrap_or_default();
-    let greedy_casks: Vec<&str> = greedy_casks.split_whitespace().collect();
-    let any = greedy || args.greedy_latest || args.greedy_auto_updates || !greedy_casks.is_empty();
-    let mut all = outdated_ops::outdated_casks(&ctx.cfg, index, Some(names), any)?;
-    all.retain(|o| match index.cask(&o.token) {
-        Some(cask) if outdated_ops::is_cask_disabled(&cask) => false,
-        _ if greedy || greedy_casks.contains(&o.token.as_str()) => true,
-        Some(cask) if cask.is_latest() => args.greedy_latest,
-        Some(cask) if cask.auto_updates => args.greedy_auto_updates,
-        _ => true,
-    });
-    Ok(all)
 }
 
 pub fn missing(ctx: &Ctx, args: &MissingArgs) -> Result<()> {

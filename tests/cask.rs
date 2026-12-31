@@ -881,14 +881,7 @@ fn cli_uninstall_cask_honors_dry_run() {
         "uninstall --dry-run failed: {}",
         String::from_utf8_lossy(&out.stderr)
     );
-    assert!(
-        stdout.contains("==> Would uninstall Cask rectangle"),
-        "{stdout}"
-    );
-    assert!(
-        stdout.contains("Would purge files for version 1.0 of Cask rectangle"),
-        "{stdout}"
-    );
+    assert_eq!(stdout, "Would uninstall Cask rectangle\n");
 
     assert!(app.is_dir(), "the dry run removed {}", app.display());
     assert_eq!(tree(&caskroom), before, "the dry run changed the Caskroom");
